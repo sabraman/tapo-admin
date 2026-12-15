@@ -46,11 +46,9 @@ jobs:
           ELECTROBUN_APPLEIDPASS: ${{ secrets.ELECTROBUN_APPLEIDPASS }}
           ELECTROBUN_TEAMID: ${{ secrets.ELECTROBUN_TEAMID }}
 
-      - name: Package and verify macOS ZIP
+      - name: Verify macOS update and package ZIP
         if: runner.os == 'macOS'
         run: bash scripts/electrobun/package-macos.sh
-        env:
-          ELECTROBUN_DEVELOPER_ID: ${{ secrets.ELECTROBUN_DEVELOPER_ID }}
 
       - name: Upload Electrobun artifacts
         uses: actions/upload-artifact@v4

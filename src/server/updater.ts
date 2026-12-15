@@ -10,7 +10,7 @@ export interface AppUpdaterBridge {
 }
 
 export function getPackageVersion(): string {
-  return typeof pkg.version === "string" && pkg.version.trim() ? pkg.version.trim() : "0.2.2";
+  return typeof pkg.version === "string" && pkg.version.trim() ? pkg.version.trim() : "0.2.3";
 }
 
 export function normalizeReleaseRepo(raw?: string): string {

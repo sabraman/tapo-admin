@@ -59,7 +59,7 @@ bash scripts/electrobun/package-macos.sh
 ```
 
 Platform notes:
-- **macOS:** `electrobun.config.ts` requests the `com.apple.security.device.audio-input` entitlement, and `scripts/electrobun/post-wrap.ts` injects `NSMicrophoneUsageDescription` into `Info.plist` for two-way talkback. Set `ELECTROBUN_DEVELOPER_ID` (and optionally `ELECTROBUN_APPLEID` / `ELECTROBUN_APPLEAPIKEY`) to enable codesigning and notarization.
+- **macOS:** `electrobun.config.ts` requests the `com.apple.security.device.audio-input` entitlement, and `scripts/electrobun/post-wrap.ts` injects `NSMicrophoneUsageDescription` into `Info.plist` for two-way talkback. Stable builds use ad-hoc signing by default. Electrobun signs the app before generating updates. CI checks the update archive’s SHA-256 and the extracted app’s signature before packaging the same app as a ZIP. Set `ELECTROBUN_DEVELOPER_ID` to sign with a Developer ID and configure `ELECTROBUN_APPLEID` or `ELECTROBUN_APPLEAPIKEY` for notarization.
 - **FFmpeg in desktop builds:** The desktop entrypoint checks `Resources/app/bin/ffmpeg` (or `ffmpeg.exe` on Windows) first and falls back to `ffmpeg` on your system `PATH`.
 - **User data:** Desktop state (Tapo session, store metadata, snapshots, and clips) is stored in the OS user-data directory (`Utils.paths.userData`).
 

@@ -1,6 +1,6 @@
 {
   "name": "tapo-admin",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Multi-camera live view, PTZ, two-way audio, and SD archive viewer for TP-Link Tapo cameras via Electrobun desktop or Docker.",
   "license": "MIT",
   "type": "module",
@@ -10,7 +10,7 @@
     "start": "bun src/server/index.ts",
     "build:client": "bun run scripts/build-client.ts",
     "desktop:dev": "bunx electrobun dev",
-    "desktop:build": "bunx electrobun build --env=stable",
+    "desktop:build": "bun run scripts/electrobun/build-stable.ts",
     "desktop:build:dev": "bunx electrobun build",
     "icons:generate": "bun run scripts/generate-icons.ts",
     "typecheck": "bunx tsc --noEmit",

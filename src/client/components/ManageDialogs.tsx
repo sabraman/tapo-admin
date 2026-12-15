@@ -965,7 +965,7 @@ export function SystemSettingsDialog({
                           <span className="text-muted-foreground text-xs">
                             {t("updateCurrentVersion", {
                               version:
-                                updateState?.currentVersion ?? capabilities?.appVersion ?? "0.2.2",
+                                updateState?.currentVersion ?? capabilities?.appVersion ?? "0.2.3",
                             })}
                           </span>
                         </div>

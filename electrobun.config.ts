@@ -50,6 +50,7 @@ export default {
   },
   scripts: {
     preBuild: "./scripts/electrobun/pre-build.ts",
+    postBuild: "./scripts/electrobun/post-wrap.ts",
     postWrap: "./scripts/electrobun/post-wrap.ts",
   },
   release: {
