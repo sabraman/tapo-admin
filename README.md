@@ -40,6 +40,8 @@ To run without physical cameras, set `TAPO_DEBUG_EMULATOR=true` in `.env` (or ru
 
 ## Desktop App (Electrobun: macOS & Windows)
 
+**Install on Apple Silicon Macs:** Download [macos-arm64-TapoAdmin.zip](https://github.com/sabraman/tapo-admin/releases/latest/download/macos-arm64-TapoAdmin.zip), double-click it in Finder, then move Tapo Admin to Applications and open it. The DMG is also available. Builds without a Developer ID use an ad-hoc signature and may trigger a macOS warning. If you trust the download, follow [Apple’s instructions for opening an app from an unidentified developer](https://support.apple.com/guide/mac-help/mh40616/mac).
+
 Tapo Admin packages as a native desktop application using **Electrobun v2** (`WKWebView` on macOS, WebView2 on Windows) with a local loopback server bound to `127.0.0.1` on an ephemeral port and a system tray menu.
 
 ```sh
@@ -51,6 +53,9 @@ bun run desktop:dev
 
 # Build stable desktop installer / bundle (macOS .app/.dmg or Windows installer)
 bun run desktop:build
+
+# Package and verify the standalone ZIP on Apple Silicon
+bash scripts/electrobun/package-macos.sh
 ```
 
 Platform notes:

@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync } from "node:fs";
 import { join } from "node:path";
 
@@ -48,5 +49,10 @@ if (process.env.ELECTROBUN_OS === "macos" && process.env.ELECTROBUN_WRAPPER_BUND
         throw new Error(`Failed to codesign bundled ffmpeg (exit ${signProc.exitCode})`);
       }
     }
+  }
+
+  if (!process.env.ELECTROBUN_DEVELOPER_ID && process.env.ELECTROBUN_BUILD_ENV === "stable") {
+    execFileSync("codesign", ["--force", "--sign", "-", bundlePath], { stdio: "inherit" });
+    execFileSync("codesign", ["--verify", "--deep", "--strict", bundlePath], { stdio: "inherit" });
   }
 }

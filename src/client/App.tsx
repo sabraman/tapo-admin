@@ -96,11 +96,11 @@ const DEFAULT_CAPABILITIES: RuntimeCapabilities = {
   ffmpegAvailable: true,
   debugEmulatorEnabled: false,
   desktopApp: false,
-  appVersion: "0.2.1",
+  appVersion: "0.2.2",
 };
 
 const DEFAULT_UPDATE_STATE: AppUpdateState = {
-  currentVersion: "0.2.1",
+  currentVersion: "0.2.2",
   phase: "idle",
   canAutoUpdate: false,
   releaseUrl: "https://github.com/sabraman/tapo-admin/releases/latest",
