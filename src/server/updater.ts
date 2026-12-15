@@ -10,7 +10,7 @@ export interface AppUpdaterBridge {
 }
 
 export function getPackageVersion(): string {
-  return typeof pkg.version === "string" && pkg.version.trim() ? pkg.version.trim() : "0.2.0";
+  return typeof pkg.version === "string" && pkg.version.trim() ? pkg.version.trim() : "0.2.1";
 }
 
 export function normalizeReleaseRepo(raw?: string): string {
@@ -23,6 +23,40 @@ export function normalizeReleaseRepo(raw?: string): string {
 
 export function getDefaultReleaseUrl(repo = DEFAULT_GITHUB_REPO): string {
   return `https://github.com/${normalizeReleaseRepo(repo)}/releases/latest`;
+}
+
+/**
+ * Normalizes Electrobun updater progress into a 0..100 integer percentage.
+ * Handles both 0..1 fractional progress (used by Electrobun's native core),
+ * 0..100 percentage values, and raw bytesDownloaded/totalBytes counters.
+ */
+export function normalizeUpdateProgress(
+  details?: { progress?: number; bytesDownloaded?: number; totalBytes?: number },
+  prevProgress?: number,
+): number | undefined {
+  const bytes = details?.bytesDownloaded;
+  const total = details?.totalBytes;
+  if (
+    typeof bytes === "number" &&
+    typeof total === "number" &&
+    Number.isFinite(bytes) &&
+    Number.isFinite(total) &&
+    total > 0 &&
+    bytes >= 0
+  ) {
+    return Math.min(100, Math.max(0, Math.round((bytes / total) * 100)));
+  }
+
+  const raw = details?.progress;
+  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) {
+    if (raw === 0) {
+      return prevProgress && prevProgress > 0 ? prevProgress : undefined;
+    }
+    const pct = raw <= 1 ? raw * 100 : raw;
+    return Math.min(100, Math.max(1, Math.round(pct)));
+  }
+
+  return prevProgress;
 }
 
 function parseSemver(version: string): { core: [number, number, number]; pre: string[] } | null {

@@ -4,6 +4,7 @@ import {
   createFallbackUpdater,
   getDefaultReleaseUrl,
   getPackageVersion,
+  normalizeUpdateProgress,
   type AppUpdaterBridge,
 } from "../server/updater";
 import type { AppUpdateState } from "../shared/types";
@@ -55,17 +56,30 @@ export function createDesktopUpdaterBridge(): AppUpdaterBridge {
 
   try {
     Updater.onStatusChange((entry: UpdateStatusEntry) => {
-      const progress =
-        typeof entry.details?.progress === "number" ? entry.details.progress : state.progress;
+      const progress = normalizeUpdateProgress(entry.details, state.progress);
 
       if (entry.status === "checking") {
         state = { ...state, phase: "checking", message: entry.message, error: undefined };
       } else if (isDownloadStatus(entry.status)) {
+        const stageFloor =
+          entry.status === "applying-patch"
+            ? 75
+            : entry.status === "patch-applied" || entry.status === "patch-chain-complete"
+              ? 88
+              : entry.status === "decompressing" || entry.status === "extracting-version"
+                ? 92
+                : undefined;
+        const effectiveProgress =
+          progress !== undefined
+            ? stageFloor !== undefined
+              ? Math.max(progress, stageFloor)
+              : progress
+            : stageFloor;
         state = {
           ...state,
           phase: "downloading",
           message: entry.message,
-          progress,
+          progress: effectiveProgress,
           error: undefined,
         };
       } else if (entry.status === "download-complete") {
@@ -170,7 +184,8 @@ export function createDesktopUpdaterBridge(): AppUpdaterBridge {
     state = {
       ...state,
       phase: "downloading",
-      progress: 0,
+      progress: undefined,
+      message: undefined,
       error: undefined,
     };
 

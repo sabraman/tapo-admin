@@ -627,6 +627,19 @@ describe("Updater & Release Helpers", () => {
     expect(normalizeReleaseRepo("")).toBe("sabraman/tapo-admin");
   });
 
+  test("normalizes Electrobun updater progress from 0..1 floats, percentages, and byte counts", async () => {
+    const { normalizeUpdateProgress } = await import("../src/server/updater");
+    expect(normalizeUpdateProgress({ progress: 0.5 })).toBe(50);
+    expect(normalizeUpdateProgress({ progress: 0.35 })).toBe(35);
+    expect(normalizeUpdateProgress({ progress: 1 })).toBe(100);
+    expect(normalizeUpdateProgress({ progress: 64 })).toBe(64);
+    expect(
+      normalizeUpdateProgress({ progress: 0.1, bytesDownloaded: 4_000_000, totalBytes: 10_000_000 }),
+    ).toBe(40);
+    expect(normalizeUpdateProgress({ progress: 0 })).toBeUndefined();
+    expect(normalizeUpdateProgress({ progress: 0 }, 42)).toBe(42);
+  });
+
   test("createFallbackUpdater handles 404, newer releases, up-to-date, and network errors", async () => {
     const u404 = createFallbackUpdater({
       currentVersion: "0.1.0",

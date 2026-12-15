@@ -965,7 +965,7 @@ export function SystemSettingsDialog({
                           <span className="text-muted-foreground text-xs">
                             {t("updateCurrentVersion", {
                               version:
-                                updateState?.currentVersion ?? capabilities?.appVersion ?? "0.2.0",
+                                updateState?.currentVersion ?? capabilities?.appVersion ?? "0.2.1",
                             })}
                           </span>
                         </div>
@@ -987,7 +987,7 @@ export function SystemSettingsDialog({
                         }
                         if (phase === "downloading") {
                           const label =
-                            typeof updateState?.progress === "number"
+                            typeof updateState?.progress === "number" && updateState.progress > 0
                               ? t("updateStatusDownloadingPct", {
                                   pct: Math.round(updateState.progress),
                                 })
@@ -1016,14 +1016,25 @@ export function SystemSettingsDialog({
                       })()}
                     </div>
 
-                    {updateState?.phase === "downloading" && (
-                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
-                        <div
-                          className="h-full rounded-full bg-primary transition-all duration-300"
-                          style={{
-                            width: `${Math.max(6, Math.min(100, Math.round(updateState.progress ?? 0)))}%`,
-                          }}
-                        />
+                    {(updateState?.phase === "downloading" || updateState?.phase === "applying") && (
+                      <div className="flex flex-col gap-1">
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                          {typeof updateState.progress === "number" && updateState.progress > 0 ? (
+                            <div
+                              className="h-full rounded-full bg-primary transition-all duration-300"
+                              style={{
+                                width: `${Math.max(4, Math.min(100, Math.round(updateState.progress)))}%`,
+                              }}
+                            />
+                          ) : (
+                            <div className="h-full w-1/3 animate-pulse rounded-full bg-primary/80" />
+                          )}
+                        </div>
+                        {updateState.message && (
+                          <span className="truncate text-[11px] text-muted-foreground">
+                            {updateState.message}
+                          </span>
+                        )}
                       </div>
                     )}
 
