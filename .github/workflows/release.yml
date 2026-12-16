@@ -50,6 +50,19 @@ jobs:
         if: runner.os == 'macOS'
         run: bash scripts/electrobun/package-macos.sh
 
+      - name: Install NSIS
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis.exe -ErrorAction SilentlyContinue)) {
+            choco install nsis -y --no-progress
+          }
+
+      - name: Package Windows single-file installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/electrobun/package-windows.ps1
+
       - name: Upload Electrobun artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -113,6 +126,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           body: |
+            **Windows (x64)** — Download [win-x64-TapoAdmin-Setup.exe](https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/win-x64-TapoAdmin-Setup.exe) and run it. Installs per-user with Desktop and Start Menu shortcuts and keeps in-app auto-updates enabled.
+
             **macOS (Apple Silicon)** — Download [macos-arm64-TapoAdmin.zip](https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/macos-arm64-TapoAdmin.zip), unzip it and move Tapo Admin to Applications. The DMG is also available.
           generate_release_notes: true
           files: release-assets/*

@@ -40,6 +40,8 @@ To run without physical cameras, set `TAPO_DEBUG_EMULATOR=true` in `.env` (or ru
 
 ## Desktop App (Electrobun: macOS & Windows)
 
+**Install on Windows (x64):** Download [win-x64-TapoAdmin-Setup.exe](https://github.com/sabraman/tapo-admin/releases/latest/download/win-x64-TapoAdmin-Setup.exe) and run it. It installs per-user (no admin rights needed), adds Desktop and Start Menu shortcuts, registers an uninstaller in Windows Settings → Apps, and keeps in-app auto-updates enabled. Builds are not code-signed, so Windows SmartScreen may ask you to confirm before running the installer.
+
 **Install on Apple Silicon Macs:** Download [macos-arm64-TapoAdmin.zip](https://github.com/sabraman/tapo-admin/releases/latest/download/macos-arm64-TapoAdmin.zip), double-click it in Finder, then move Tapo Admin to Applications and open it. The DMG is also available. Builds without a Developer ID use an ad-hoc signature and may trigger a macOS warning. If you trust the download, follow [Apple’s instructions for opening an app from an unidentified developer](https://support.apple.com/guide/mac-help/mh40616/mac).
 
 Tapo Admin packages as a native desktop application using **Electrobun v2** (`WKWebView` on macOS, WebView2 on Windows) with a local loopback server bound to `127.0.0.1` on an ephemeral port and a system tray menu.
@@ -56,9 +58,13 @@ bun run desktop:build
 
 # Package and verify the standalone ZIP on Apple Silicon
 bash scripts/electrobun/package-macos.sh
+
+# Package the single-file Windows installer (after desktop:build on Windows)
+pwsh scripts/electrobun/package-windows.ps1
 ```
 
 Platform notes:
+- **Windows:** `bun run desktop:build` produces Electrobun's `win-x64-TapoAdmin-Setup.zip` (a setup executable plus a hidden `.installer` payload folder). `scripts/electrobun/package-windows.ps1` wraps that package into a single `win-x64-TapoAdmin-Setup.exe` using NSIS (`makensis` must be on `PATH` or installed in the default NSIS location) and hands off to Electrobun's own installer, so shortcuts, the uninstall entry, and auto-updates behave exactly as Electrobun intends.
 - **macOS:** `electrobun.config.ts` requests the `com.apple.security.device.audio-input` entitlement, and `scripts/electrobun/post-wrap.ts` injects `NSMicrophoneUsageDescription` into `Info.plist` for two-way talkback. Stable builds use ad-hoc signing by default. Electrobun signs the app before generating updates. CI checks the update archive’s SHA-256 and the extracted app’s signature before packaging the same app as a ZIP. Set `ELECTROBUN_DEVELOPER_ID` to sign with a Developer ID and configure `ELECTROBUN_APPLEID` or `ELECTROBUN_APPLEAPIKEY` for notarization.
 - **FFmpeg in desktop builds:** The desktop entrypoint checks `Resources/app/bin/ffmpeg` (or `ffmpeg.exe` on Windows) first and falls back to `ffmpeg` on your system `PATH`.
 - **User data:** Desktop state (Tapo session, store metadata, snapshots, and clips) is stored in the OS user-data directory (`Utils.paths.userData`).
@@ -80,7 +86,7 @@ git push origin v0.2.0
 ```
 
 The release workflow:
-1. Builds macOS & Windows desktop installers and Electrobun update manifests (`*-update.json`, `.patch`, and compressed bundles).
+1. Builds macOS & Windows desktop installers — including the single-file `win-x64-TapoAdmin-Setup.exe` for Windows — and Electrobun update manifests (`*-update.json`, `.patch`, and compressed bundles).
 2. Builds and pushes multi-arch Docker images (`linux/amd64`, `linux/arm64`) to `ghcr.io/sabraman/tapo-admin`.
 3. Publishes all desktop artifacts onto the GitHub Release page so existing desktop installations auto-update.
 
