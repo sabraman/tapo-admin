@@ -70,6 +70,18 @@ export type RelayStatus =
   | "encrypted"
   | "error";
 
+export interface DiagnosticStatus {
+  active: boolean;
+  id: string | null;
+  endsAt: number;
+  sent: number;
+  pending: number;
+  dropped: number;
+  failed: boolean;
+  /** Stays on this computer. The collector sees only the session-specific numbers. */
+  cameraNumbers: Record<string, number>;
+}
+
 export interface CameraTelemetry {
   deviceId: string;
   status: RelayStatus;

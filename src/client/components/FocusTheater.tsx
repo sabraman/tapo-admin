@@ -650,7 +650,7 @@ export function FocusTheater({
             deviceId={camera.deviceId}
             lastError={telemetry?.lastError}
             mirrorDeviceId={camera.mirrorSourceDeviceId}
-            online={camera.accessPlatform === "IOT" || online}
+            online={isCameraOnline(camera) || online}
             panOffset={isSim ? simPanOffset : undefined}
             quality="hd"
             rotate180={Boolean(camera.orientation?.rotate180)}

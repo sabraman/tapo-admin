@@ -1,0 +1,17 @@
+tapo.example.org {
+    @upload {
+        path /tapo/v1
+        method POST
+    }
+    handle @upload {
+        request_body {
+            max_size 98304
+        }
+        reverse_proxy 127.0.0.1:8787 {
+            header_up X-Tapo-Peer {remote_host}
+            header_up -Cookie
+            header_up -Authorization
+        }
+    }
+    respond 404
+}

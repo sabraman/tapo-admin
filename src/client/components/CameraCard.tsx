@@ -72,7 +72,7 @@ export function CameraCard({
           deviceId={camera.deviceId}
           lastError={telemetry?.lastError}
           mirrorDeviceId={camera.mirrorSourceDeviceId}
-          online={camera.accessPlatform === "IOT" || online}
+          online={isCameraOnline(camera) || online}
           quality="grid"
           rotate180={Boolean(camera.orientation?.rotate180)}
           targetFps={settings.gridFps}

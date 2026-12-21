@@ -1,4 +1,5 @@
 import {
+  ActivityIcon,
   AlertTriangleIcon,
   CheckIcon,
   ChevronDownIcon,
@@ -59,6 +60,7 @@ import {
   type EmulatedState,
 } from "@/lib/debug-emulator";
 import { ffmpegInstallButtonLabel, useI18n } from "@/lib/i18n";
+import { useDiagnostics } from "@/lib/use-diagnostics";
 import { cn } from "@/lib/utils";
 import type {
   AppUpdateState,
@@ -96,11 +98,11 @@ const DEFAULT_CAPABILITIES: RuntimeCapabilities = {
   ffmpegAvailable: true,
   debugEmulatorEnabled: false,
   desktopApp: false,
-  appVersion: "0.2.4",
+  appVersion: "0.2.5",
 };
 
 const DEFAULT_UPDATE_STATE: AppUpdateState = {
-  currentVersion: "0.2.4",
+  currentVersion: "0.2.5",
   phase: "idle",
   canAutoUpdate: false,
   releaseUrl: "https://github.com/sabraman/tapo-admin/releases/latest",
@@ -117,6 +119,9 @@ export function App(): React.ReactElement {
   const [initialUpdateCheckDone, setInitialUpdateCheckDone] = useState(false);
   const [updateToastVersion, setUpdateToastVersion] = useState<string | null>(null);
   const [auth, setAuth] = useState<AuthState>({ status: "unauthenticated" });
+  const diagnostics = useDiagnostics(
+    capabilities.desktopApp && accessUnlocked && auth.status === "authenticated",
+  );
   const [cameras, setCameras] = useState<CameraMeta[]>([]);
   const [stores, setStores] = useState<Store[]>([]);
   const [telemetry, setTelemetry] = useState<Record<string, CameraTelemetry>>({});
@@ -1072,6 +1077,23 @@ export function App(): React.ReactElement {
             <TooltipPopup>{t("galleryTooltip")}</TooltipPopup>
           </Tooltip>
 
+          {diagnostics.status?.active && (
+            <Button
+              aria-label={t("diagnosticsActive")}
+              className="text-info-foreground"
+              onClick={() => {
+                setSystemTab("diagnostics");
+                setSystemOpen(true);
+              }}
+              size="sm"
+              title={t("diagnosticsActive")}
+              variant="outline"
+            >
+              <ActivityIcon aria-hidden="true" />
+              <span className="hidden text-xs xl:inline">{t("diagnosticsActive")}</span>
+            </Button>
+          )}
+
           <Tooltip>
             <TooltipTrigger
               render={
@@ -1249,6 +1271,7 @@ export function App(): React.ReactElement {
         auth={auth}
         cameras={effectiveCameras}
         capabilities={capabilities}
+        diagnostics={diagnostics}
         ffmpegInstall={ffmpegInstall}
         initialTab={systemTab}
         logs={logs}

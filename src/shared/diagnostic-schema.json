@@ -1,0 +1,20 @@
+{
+  "events": [
+    "session_start", "runtime", "camera_state", "ws_open", "ws_pressure", "ws_close",
+    "relay_queue", "relay_start", "relay_alloc", "relay_tcp", "relay_tls", "relay_first_byte",
+    "relay_http", "relay_first_part", "relay_video", "relay_keyframe", "relay_stats",
+    "relay_ffmpeg_start", "relay_ffmpeg_output", "relay_ffmpeg_exit", "relay_end", "relay_retry",
+    "client_attached", "client_ws_open", "client_first_bytes", "client_decoder_ready",
+    "client_first_frame", "client_metrics", "client_stall", "client_reset", "client_ws_close",
+    "client_error", "client_fallback"
+  ],
+  "fields": [
+    "os", "arch", "version", "cores", "memoryMB", "rssMB", "heapMB", "lagMs", "cpuPct",
+    "cameraCount", "active", "streaming", "waiting", "failed", "ffmpeg", "gridFpsX10",
+    "reconnects", "latencyMs", "buffered", "transport", "quality", "elapsedMs", "intervalMs",
+    "bytes", "frames", "fps", "dropped", "queue", "width", "height", "reason", "code", "stallMs",
+    "attempt", "ms", "depth", "waitMs", "hd", "subscribers", "audioSubscribers", "status",
+    "parts", "controls", "acks", "gaps", "unacked", "kbps", "videoAgeMs", "failures", "retryMs",
+    "kind", "intended"
+  ]
+}

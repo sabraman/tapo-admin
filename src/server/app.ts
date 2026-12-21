@@ -20,6 +20,7 @@ import {
   type RunningTapoServer,
   type StartTapoServerOptions,
 } from "./config";
+import { StreamDiagnostics } from "./diagnostics";
 import { createFfmpegInstaller } from "./ffmpeg-installer";
 import { captureSdRecordingMp4Buffer, streamSdRecordingMp4 } from "./playback";
 import { AppStorage, type StoredSession } from "./storage";
@@ -28,9 +29,10 @@ import { type CloudFamily, TapoCloudClient, TapoCloudError } from "./tapo-cloud"
 import { createFallbackUpdater, getPackageVersion } from "./updater";
 
 export interface WsStreamData {
-  kind: "fmp4" | "ts" | "audio" | "talk";
+  kind: "fmp4" | "ts" | "mjpeg" | "audio" | "talk";
   deviceId: string;
   quality?: "grid" | "hd";
+  pressureAt?: number;
   unsub?: () => void;
   talkHandle?: { sendAlaw: (alaw: Uint8Array) => void; close: () => void };
 }
@@ -135,6 +137,13 @@ export function startTapoServer(options: StartTapoServerOptions = {}): RunningTa
 
   const getSettings = (): DashboardSettings => workspace.settings;
 
+  const diagnostics: StreamDiagnostics | undefined = desktopApp && hostname === "127.0.0.1"
+    ? new StreamDiagnostics(() => ({
+        cameras: streams.getAllTelemetry(), settings: getSettings(),
+        ffmpeg: Boolean(resolvedFfmpegPath), version: appVersion,
+      }))
+    : undefined;
+
   const streams = new StreamManager(
     client,
     getCreds,
@@ -142,6 +151,7 @@ export function startTapoServer(options: StartTapoServerOptions = {}): RunningTa
     handleAuthExpired,
     {
       ffmpegPath: () => resolvedFfmpegPath,
+      diagnose: diagnostics ? (deviceId, event, fields) => diagnostics.record(deviceId, event, fields) : undefined,
       getLang: getServerLang,
     },
   );
@@ -343,6 +353,7 @@ export function startTapoServer(options: StartTapoServerOptions = {}): RunningTa
           cameras = res.cameras;
           cloudFamilies = res.families;
         } else {
+          diagnostics?.clear();
           session = null;
           storage.clearSession();
           cameras = [];
@@ -407,6 +418,15 @@ export function startTapoServer(options: StartTapoServerOptions = {}): RunningTa
     });
   }
 
+  function traceSocket(data: WsStreamData, event: string, extra?: Record<string, number>) {
+    if (!diagnostics?.active || data.kind === "talk" || data.kind === "audio") return;
+    diagnostics.record(data.deviceId, event, {
+      transport: data.kind === "ts" ? 1 : data.kind === "mjpeg" ? 2 : 3,
+      quality: data.kind === "fmp4" || data.quality === "hd" ? 2 : 1,
+      ...extra,
+    });
+  }
+
   const serveOptions: Parameters<typeof Bun.serve<WsStreamData>>[0] = {
     hostname,
     port,
@@ -426,11 +446,12 @@ export function startTapoServer(options: StartTapoServerOptions = {}): RunningTa
             return jsonErr(tServer(reqLang, "access_locked"), 401, { code: "ACCESS_LOCKED" });
           }
 
-          const wsFmp4Match = pathname.match(/^\/ws\/fmp4\/([^/]+)$/);
-          if (wsFmp4Match) {
-            const deviceId = decodeURIComponent(wsFmp4Match[1]!);
+          const wsVideoMatch = pathname.match(/^\/ws\/(fmp4|mjpeg)\/([^/]+)$/);
+          if (wsVideoMatch) {
+            const kind = wsVideoMatch[1] === "mjpeg" ? "mjpeg" : "fmp4";
+            const deviceId = decodeURIComponent(wsVideoMatch[2]!);
             if (!findCamera(deviceId)) return jsonErr(tServer(reqLang, "camera_not_found"), 404);
-            const upgraded = srv.upgrade(req, { data: { kind: "fmp4", deviceId } });
+            const upgraded = srv.upgrade(req, { data: { kind, deviceId } });
             if (upgraded) return undefined;
             return jsonErr(tServer(reqLang, "ws_upgrade_failed"), 400);
           }
@@ -487,6 +508,7 @@ export function startTapoServer(options: StartTapoServerOptions = {}): RunningTa
           }
 
           if (pathname === "/api/access/lock" && req.method === "POST") {
+            diagnostics?.stop();
             return jsonOk({ unlocked: false }, 200, {
               "Set-Cookie": accessGuard.clearCookieHeader(req),
             });
@@ -553,6 +575,51 @@ export function startTapoServer(options: StartTapoServerOptions = {}): RunningTa
             }
           }
 
+          if (pathname === "/api/diagnostics" || pathname.startsWith("/api/diagnostics/")) {
+            if (!diagnostics) return new Response(null, { status: 404 });
+            if (!session) return jsonErr(tServer(reqLang, "auth_login_first"), 401);
+            const origin = req.headers.get("origin");
+            if (url.origin !== `http://127.0.0.1:${srv.port}` || (origin !== null && origin !== url.origin) ||
+                req.headers.get("x-tapo-diagnostics") !== "1") {
+              return new Response(null, { status: 403 });
+            }
+            const headers = { "Cache-Control": "no-store" };
+            if (req.method === "GET" && pathname === "/api/diagnostics") {
+              return jsonOk(diagnostics.status(), 200, headers);
+            }
+            if (req.method === "GET" && pathname === "/api/diagnostics/export") {
+              const { id } = diagnostics.status();
+              if (!id) return new Response(null, { status: 404 });
+              return new Response(diagnostics.export(), {
+                headers: {
+                  ...headers, "Content-Type": "application/x-ndjson",
+                  "Content-Disposition": contentDisposition("attachment", `tapo-diagnostics-${id}.ndjson`),
+                },
+              });
+            }
+            if (req.method !== "POST") return new Response(null, { status: 405 });
+            if (req.headers.get("content-type")?.split(";")[0]?.trim() !== "application/json") {
+              return new Response(null, { status: 415 });
+            }
+            if (pathname === "/api/diagnostics/start" || pathname === "/api/diagnostics/stop") {
+              if (pathname.endsWith("/start")) diagnostics.start();
+              else diagnostics.stop();
+              return jsonOk(diagnostics.status(), 200, headers);
+            }
+            if (pathname === "/api/diagnostics/events") {
+              if (!diagnostics.active) return new Response(null, { status: 409 });
+              const length = Number(req.headers.get("content-length"));
+              if (!length || length > 65536) return new Response(null, { status: 413 });
+              const id = diagnostics.status().id;
+              const data = await req.json().catch(() => null) as { events?: unknown[] } | null;
+              if (!Array.isArray(data?.events) || data.events.length > 48) return new Response(null, { status: 400 });
+              if (!diagnostics.active || id !== diagnostics.status().id) return new Response(null, { status: 409 });
+              diagnostics.client(data.events);
+              return new Response(null, { status: 204 });
+            }
+            return new Response(null, { status: 404 });
+          }
+
           if (pathname === "/api/auth/login" && req.method === "POST") {
             const body = (await req.json()) as { email?: string; password?: string };
             const email = body.email?.trim() ?? "";
@@ -560,6 +627,7 @@ export function startTapoServer(options: StartTapoServerOptions = {}): RunningTa
             if (!email || !password) return jsonErr(tServer(reqLang, "auth_missing_credentials"));
 
             const terminalUuid = storage.getOrCreateTerminalUuid();
+            diagnostics?.clear();
             volatileCreds = { email, password };
             pendingMfa = null;
 
@@ -620,6 +688,7 @@ export function startTapoServer(options: StartTapoServerOptions = {}): RunningTa
               pendingMfa.mfaProcessId,
               mfaType,
             );
+            diagnostics?.clear();
             session = {
               email: pendingMfa.email,
               baseUrl: verified.baseUrl,
@@ -637,6 +706,7 @@ export function startTapoServer(options: StartTapoServerOptions = {}): RunningTa
           }
 
           if (pathname === "/api/auth/logout" && req.method === "POST") {
+            diagnostics?.clear();
             streams.stopAll();
             client.resetServiceCache();
             pendingMfa = null;
@@ -1499,6 +1569,25 @@ export function startTapoServer(options: StartTapoServerOptions = {}): RunningTa
     websocket: {
       open(ws) {
         const { kind, deviceId, quality } = ws.data;
+        traceSocket(ws.data, "ws_open");
+        const pressure = (dropped: boolean) => {
+          if (!diagnostics?.active || Date.now() - (ws.data.pressureAt ?? 0) < 2000) return;
+          ws.data.pressureAt = Date.now();
+          traceSocket(ws.data, "ws_pressure", { buffered: ws.getBufferedAmount(), dropped: Number(dropped) });
+        };
+        if (kind === "mjpeg") {
+          ws.data.unsub = streams.subscribeMjpeg(deviceId, (jpeg) => {
+            try {
+              // JPEGs are independent. Skip frames while a slow client drains the previous one.
+              if (ws.getBufferedAmount() === 0) ws.sendBinary(jpeg);
+              else pressure(true);
+            } catch {
+              ws.close(1011);
+            }
+          });
+          return;
+        }
+
         if (kind === "audio") {
           ws.data.unsub = streams.subscribeRawAudio(deviceId, (mulaw) => {
             try {
@@ -1537,7 +1626,7 @@ export function startTapoServer(options: StartTapoServerOptions = {}): RunningTa
                 const frame = Buffer.allocUnsafe(1 + payload.length);
                 frame[0] = 0x01;
                 payload.copy(frame, 1);
-                ws.sendBinary(frame);
+                if (ws.sendBinary(frame) < 1) pressure(false);
               } else {
                 ws.sendBinary(Buffer.from([0x03]));
               }
@@ -1557,12 +1646,12 @@ export function startTapoServer(options: StartTapoServerOptions = {}): RunningTa
               frame[1] = mimeBuf.length;
               mimeBuf.copy(frame, 2);
               payload.copy(frame, 2 + mimeBuf.length);
-              ws.sendBinary(frame);
+              if (ws.sendBinary(frame) < 1) pressure(false);
             } else if (evKind === "frag") {
               const frame = Buffer.allocUnsafe(1 + payload.length);
               frame[0] = 0x02;
               payload.copy(frame, 1);
-              ws.sendBinary(frame);
+              if (ws.sendBinary(frame) < 1) pressure(false);
             } else if (evKind === "reset") {
               ws.sendBinary(Buffer.from([0x03]));
             }
@@ -1577,7 +1666,8 @@ export function startTapoServer(options: StartTapoServerOptions = {}): RunningTa
           ws.data.talkHandle.sendAlaw(bytes);
         }
       },
-      close(ws) {
+      close(ws, code) {
+        traceSocket(ws.data, "ws_close", { code });
         ws.data.unsub?.();
         ws.data.unsub = undefined;
         ws.data.talkHandle?.close();
@@ -1600,6 +1690,7 @@ export function startTapoServer(options: StartTapoServerOptions = {}): RunningTa
   const stop = () => {
     if (stopped) return;
     stopped = true;
+    diagnostics?.clear();
     streams.stopAll();
     void server.stop(true);
   };

@@ -1,0 +1,35 @@
+[Unit]
+Description=Tapo Admin diagnostic log collector
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 -I -B /opt/tapo-diagnostics/collector.py serve
+WorkingDirectory=/opt/tapo-diagnostics
+Environment=TAPO_DIAGNOSTICS_SCHEMA=/opt/tapo-diagnostics/diagnostic-schema.json
+DynamicUser=yes
+StateDirectory=tapo-diagnostics
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=5s
+MemoryMax=128M
+TasksMax=8
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+
+[Install]
+WantedBy=multi-user.target

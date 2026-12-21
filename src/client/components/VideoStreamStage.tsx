@@ -1,6 +1,6 @@
 import { EncodedPacketSink, Input, MPEG_TS, ReadableStreamSource } from "mediabunny";
 import type React from "react";
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { Spinner } from "@/components/ui/spinner";
 import { canUseWebCodecs } from "@/lib/api";
 import { isSimulatedCamera } from "@/lib/debug-emulator";
@@ -14,10 +14,10 @@ import {
   releaseMirrorLeader,
   subscribeLiveMirrorChange,
 } from "@/lib/live-mirror";
+import { attachMjpegStream } from "@/lib/mjpeg";
 import { cn } from "@/lib/utils";
+import { VideoDiagnostics, VideoIssue } from "@/lib/video-diagnostics";
 import type { GridTransport, RelayStatus } from "../../shared/types";
-
-class WebCodecsUnsupportedError extends Error {}
 
 interface VideoStreamStageProps {
   deviceId: string;
@@ -47,7 +47,7 @@ function mediaRotationStyle(
   return parts.length > 0 ? { transform: parts.join(" "), transformOrigin: "center" } : undefined;
 }
 
-export function VideoStreamStage({
+export const VideoStreamStage = memo(function VideoStreamStage({
   deviceId,
   mirrorDeviceId,
   quality,
@@ -71,7 +71,8 @@ export function VideoStreamStage({
   const isSim = isSimulatedCamera(deviceId);
   const useWebCodecs = canUseWebCodecs() && transport === "webcodecs" && !fallbackActive;
 
-  if (!online || telemetryStatus === "offline") {
+  // Keep the subscription mounted during relay errors so the worker can retry.
+  if (!online || (isSim && telemetryStatus === "offline")) {
     return (
       <div
         className={cn(
@@ -97,6 +98,25 @@ export function VideoStreamStage({
     );
   }
 
+  const retrying = telemetryStatus === "reconnecting" && Boolean(lastError);
+  const unavailable = telemetryStatus === "error" || telemetryStatus === "encrypted";
+  const pending = (
+    <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 bg-neutral-950 text-xs text-muted-foreground">
+      {telemetryStatus === "offline" ? (
+        <span>{t("stageCameraOffline")}</span>
+      ) : unavailable || retrying ? (
+        <>
+          {retrying && <Spinner className="size-4" />}
+          <span className="max-w-[85%] text-center">{lastError || t("stageStreamUnavailable")}</span>
+        </>
+      ) : (
+        <>
+          <Spinner className="size-4" />
+          <span>{t("stageConnecting")}</span>
+        </>
+      )}
+    </div>
+  );
   return (
     <div
       className={cn(
@@ -106,7 +126,7 @@ export function VideoStreamStage({
     >
       {isSim && mirrorDeviceId ? (
         <MirroredStreamStage
-          lastError={lastError}
+          pending={pending}
           panOffset={panOffset}
           quality={quality}
           rotate180={rotate180}
@@ -125,9 +145,9 @@ export function VideoStreamStage({
         />
       ) : useWebCodecs ? (
         <MediabunnyTsStage
+          pending={pending}
           deviceId={deviceId}
           keyframeOnly={quality === "grid" && targetFps <= 1}
-          lastError={lastError}
           onFallback={() => setFallbackActive(true)}
           quality={quality}
           rotate180={rotate180}
@@ -135,20 +155,27 @@ export function VideoStreamStage({
           telemetryStatus={telemetryStatus}
         />
       ) : quality === "hd" ? (
-        <MseFmp4Stage deviceId={deviceId} rotate180={rotate180} />
+        <MseFmp4Stage
+          deviceId={deviceId}
+          pending={pending}
+          rotate180={rotate180}
+          webCodecsUnavailable={transport === "webcodecs" && !fallbackActive}
+        />
       ) : (
         <MjpegStage
+          pending={pending}
           deviceId={deviceId}
-          lastError={lastError}
           rotate180={rotate180}
           telemetryStatus={telemetryStatus}
+          webCodecsUnavailable={transport === "webcodecs" && !fallbackActive}
         />
       )}
     </div>
   );
-}
+});
 
 function MediabunnyTsStage({
+  pending,
   deviceId,
   quality,
   targetFps,
@@ -157,9 +184,9 @@ function MediabunnyTsStage({
   panOffset,
   isMirrorLeader = false,
   telemetryStatus,
-  lastError,
   onFallback,
 }: {
+  pending: React.ReactElement;
   deviceId: string;
   quality: "grid" | "hd";
   targetFps: number;
@@ -168,21 +195,18 @@ function MediabunnyTsStage({
   panOffset?: { x: number; y: number };
   isMirrorLeader?: boolean;
   telemetryStatus?: RelayStatus;
-  lastError?: string | null;
   onFallback: () => void;
 }): React.ReactElement {
-  const { t } = useI18n();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [hasFrame, setHasFrame] = useState(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const targetFpsRef = useRef(targetFps);
   const keyframeOnlyRef = useRef(keyframeOnly);
   const onFallbackRef = useRef(onFallback);
-  const tRef = useRef(t);
+  const statusRef = useRef(telemetryStatus);
   targetFpsRef.current = targetFps;
   keyframeOnlyRef.current = keyframeOnly;
   onFallbackRef.current = onFallback;
-  tRef.current = t;
+  statusRef.current = telemetryStatus;
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -192,12 +216,13 @@ function MediabunnyTsStage({
 
   useEffect(() => {
     setHasFrame(false);
-    setErrorMsg(null);
+    const diagnostics = new VideoDiagnostics(deviceId, 1, quality);
 
     let unmounted = false;
     let ws: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    let consecutiveFailures = 0;
+    let socketFailures = 0;
+    let waitingSince: number | null = null;
     let gotAnyFrame = false;
 
     let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
@@ -207,6 +232,9 @@ function MediabunnyTsStage({
 
     const teardownPipeline = () => {
       pipelineGen += 1;
+      waitingSince = null;
+      gotAnyFrame = false;
+      if (!unmounted) setHasFrame(false);
       try {
         streamController?.close();
       } catch {
@@ -231,9 +259,19 @@ function MediabunnyTsStage({
       }
     };
 
-    const startPipeline = () => {
+    const fallback = (reason: VideoIssue) => {
+      diagnostics.error(reason);
+      diagnostics.fallback(reason);
       teardownPipeline();
+      onFallbackRef.current();
+    };
+
+    const startPipeline = () => {
       const myGen = pipelineGen;
+      const fail = (reason: VideoIssue) => {
+        if (unmounted || myGen !== pipelineGen) return;
+        fallback(reason);
+      };
       const readable = new ReadableStream<Uint8Array>({
         start(ctrl) {
           streamController = ctrl;
@@ -241,42 +279,48 @@ function MediabunnyTsStage({
       });
 
       const input = new Input({
-        source: new ReadableStreamSource(readable),
+        source: new ReadableStreamSource(readable, {
+          maxCacheSize: quality === "grid" ? 4 * 1024 * 1024 : undefined,
+          handleUnhandledError: () => fail(VideoIssue.reader),
+        }),
         formats: [MPEG_TS],
       });
       activeInput = input;
 
       void (async () => {
+        let failure: VideoIssue = VideoIssue.reader;
         try {
           const videoTrack = await input.getPrimaryVideoTrack();
-          if (unmounted || myGen !== pipelineGen || !videoTrack) return;
+          if (unmounted || myGen !== pipelineGen) return;
+          if (!videoTrack) return fail(VideoIssue.missingTrack);
 
           const rawConfig = await videoTrack.getDecoderConfig();
-          if (unmounted || myGen !== pipelineGen || !rawConfig) return;
+          if (unmounted || myGen !== pipelineGen) return;
+          if (!rawConfig) return fail(VideoIssue.missingConfig);
 
           const baseConfig: VideoDecoderConfig = {
             codec: rawConfig.codec,
             ...(rawConfig.description ? { description: rawConfig.description } : {}),
             ...(rawConfig.codedWidth ? { codedWidth: rawConfig.codedWidth } : {}),
             ...(rawConfig.codedHeight ? { codedHeight: rawConfig.codedHeight } : {}),
-            hardwareAcceleration: "prefer-hardware",
+            hardwareAcceleration: quality === "grid" ? "no-preference" : "prefer-hardware",
             optimizeForLatency: true,
           };
 
           let finalConfig = baseConfig;
+          failure = VideoIssue.unsupported;
           const hwCheck = await VideoDecoder.isConfigSupported(baseConfig);
           if (!hwCheck.supported) {
+            if (quality === "grid") return fail(VideoIssue.unsupported);
             finalConfig = { ...baseConfig, hardwareAcceleration: "no-preference" };
             const swCheck = await VideoDecoder.isConfigSupported(finalConfig);
-            if (!swCheck.supported) {
-              throw new WebCodecsUnsupportedError(tRef.current("stageWebCodecsUnsupported"));
-            }
+            if (!swCheck.supported) return fail(VideoIssue.unsupported);
           }
 
           if (unmounted || myGen !== pipelineGen) return;
 
           let lastDrawAt = -Infinity;
-          let decodedAnyFrame = false;
+          failure = VideoIssue.decode;
           const decoder = new VideoDecoder({
             output(frame) {
               try {
@@ -296,33 +340,27 @@ function MediabunnyTsStage({
                   canvas.height = h;
                 }
                 const ctx = canvas.getContext("2d", { alpha: false, desynchronized: true });
-                if (ctx) {
-                  ctx.drawImage(frame, 0, 0, w, h);
-                  decodedAnyFrame = true;
-                  if (!gotAnyFrame) {
-                    gotAnyFrame = true;
-                    setHasFrame(true);
-                    setErrorMsg(null);
-                  }
-                  consecutiveFailures = 0;
+                if (!ctx) return fail(VideoIssue.draw);
+                ctx.drawImage(frame, 0, 0, w, h);
+                diagnostics.frame(w, h);
+                waitingSince = null;
+                if (!gotAnyFrame) {
+                  gotAnyFrame = true;
+                  setHasFrame(true);
                 }
+              } catch {
+                fail(VideoIssue.draw);
               } finally {
                 frame.close();
               }
             },
-            error(err) {
-              if (unmounted || myGen !== pipelineGen) return;
-              consecutiveFailures += 1;
-              if (!decodedAnyFrame || consecutiveFailures >= 2) {
-                onFallbackRef.current();
-              } else {
-                setErrorMsg(err.message);
-              }
-            },
+            error: () => fail(VideoIssue.decode),
           });
-          decoder.configure(finalConfig);
           activeDecoder = decoder;
+          decoder.configure(finalConfig);
+          diagnostics.configured(finalConfig.codedWidth, finalConfig.codedHeight);
 
+          failure = VideoIssue.reader;
           const sink = new EncodedPacketSink(videoTrack);
           let sawFirstKey = false;
           let waitingForKeyRecovery = false;
@@ -352,23 +390,22 @@ function MediabunnyTsStage({
                 waitingForKeyRecovery = true;
               }
               if (waitingForKeyRecovery) {
-                if (!isKey) continue;
+                if (!isKey) {
+                  diagnostics.drop();
+                  continue;
+                }
                 waitingForKeyRecovery = false;
               }
             }
 
+            failure = VideoIssue.decode;
             decoder.decode(packet.toEncodedVideoChunk());
+            failure = VideoIssue.reader;
           }
-        } catch (err) {
-          if (unmounted || myGen !== pipelineGen) return;
-          const msg = err instanceof Error ? err.message : String(err);
-          consecutiveFailures += 1;
-          if (err instanceof WebCodecsUnsupportedError || consecutiveFailures >= 2) {
-            onFallbackRef.current();
-          } else {
-            setErrorMsg(msg);
-          }
+        } catch {
+          // A failed reader or decoder cannot consume the next WebSocket chunk.
         }
+        fail(failure);
       })();
     };
 
@@ -377,33 +414,50 @@ function MediabunnyTsStage({
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
       ws = new WebSocket(`${proto}//${location.host}/ws/ts/${encodeURIComponent(deviceId)}?quality=${quality}`);
       ws.binaryType = "arraybuffer";
-
-      startPipeline();
+      ws.onopen = () => diagnostics.open();
 
       ws.onmessage = (ev) => {
         if (unmounted || !(ev.data instanceof ArrayBuffer)) return;
         const bytes = new Uint8Array(ev.data);
         if (bytes.length === 0) return;
         const kind = bytes[0];
-        if (kind === 0x01 && streamController) {
-          try {
-            streamController.enqueue(bytes.subarray(1));
-          } catch {
-            // pipeline closing
+        if (kind === 0x03) {
+          diagnostics.reset();
+          teardownPipeline();
+          return;
+        }
+        if (kind !== 0x01 || bytes.length < 2) return;
+        diagnostics.data(bytes.length - 1, activeDecoder?.decodeQueueSize);
+        socketFailures = 0;
+        if (statusRef.current === "streaming" || !statusRef.current) {
+          // Only count time with incoming media. Queued or failed relays cannot be fixed by FFmpeg.
+          const now = performance.now();
+          waitingSince ??= now;
+          if (now - waitingSince >= 12_000) {
+            fallback(VideoIssue.stalled);
+            return;
           }
-        } else if (kind === 0x03) {
-          startPipeline();
+        } else {
+          waitingSince = null;
+        }
+        try {
+          if (!streamController) startPipeline();
+          streamController?.enqueue(bytes.subarray(1));
+        } catch {
+          fallback(VideoIssue.reader);
         }
       };
 
       ws.onerror = () => {
+        diagnostics.error(VideoIssue.socket);
         if (!unmounted && !gotAnyFrame) {
-          consecutiveFailures += 1;
-          if (consecutiveFailures >= 2) onFallbackRef.current();
+          socketFailures += 1;
+          if (socketFailures >= 2) fallback(VideoIssue.socket);
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = ({ code }) => {
+        diagnostics.reset(code);
         teardownPipeline();
         if (!unmounted) {
           reconnectTimer = setTimeout(connect, 2200);
@@ -415,6 +469,7 @@ function MediabunnyTsStage({
 
     return () => {
       unmounted = true;
+      diagnostics.dispose();
       if (reconnectTimer) clearTimeout(reconnectTimer);
       try {
         ws?.close();
@@ -429,38 +484,25 @@ function MediabunnyTsStage({
     <>
       <canvas
         ref={canvasRef}
-        className="block h-full w-full object-contain"
+        className={cn("block h-full w-full object-contain", !hasFrame && "invisible")}
         style={mediaRotationStyle(rotate180, panOffset)}
       />
-      {!hasFrame && (
-        <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 bg-neutral-950/70 text-xs text-muted-foreground">
-          {telemetryStatus === "offline" ? (
-            <span className="max-w-[85%] text-center text-muted-foreground">
-              {t("stageCameraOffline")}
-            </span>
-          ) : telemetryStatus === "encrypted" || telemetryStatus === "error" || errorMsg ? (
-            <span className="max-w-[85%] text-center text-destructive-foreground">
-              {errorMsg || lastError || t("stageStreamUnavailable")}
-            </span>
-          ) : (
-            <>
-              <Spinner className="size-4" />
-              <span>{t("stageConnecting")}</span>
-            </>
-          )}
-        </div>
-      )}
+      {!hasFrame && pending}
     </>
   );
 }
 
 function MseFmp4Stage({
+  pending,
   deviceId,
+  webCodecsUnavailable,
   rotate180,
   panOffset,
   isMirrorLeader = false,
 }: {
+  pending: React.ReactElement;
   deviceId: string;
+  webCodecsUnavailable: boolean;
   rotate180: boolean;
   panOffset?: { x: number; y: number };
   isMirrorLeader?: boolean;
@@ -482,19 +524,20 @@ function MseFmp4Stage({
     const video = videoRef.current;
     if (!video) return;
 
+    const diagnostics = new VideoDiagnostics(deviceId, 3, "hd", { video, unavailable: webCodecsUnavailable });
+    const reportPlaybackError = () => diagnostics.error(VideoIssue.playback);
+    video.addEventListener("error", reportPlaybackError);
     let cancelled = false;
     let ws: WebSocket | null = null;
     let ms: MediaSource | null = null;
     let sb: SourceBuffer | null = null;
     let queue: Uint8Array[] = [];
     let currentUrl = "";
-    let resetPending = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
     const cleanupMs = () => {
       queue = [];
       sb = null;
-      resetPending = false;
       if (currentUrl) {
         URL.revokeObjectURL(currentUrl);
         currentUrl = "";
@@ -511,23 +554,13 @@ function MseFmp4Stage({
 
     const flush = () => {
       if (!sb || sb.updating) return;
-      if (resetPending) {
-        resetPending = false;
-        queue = [];
-        try {
-          if (sb.buffered.length > 0) {
-            sb.remove(0, Infinity);
-            return;
-          }
-        } catch {
-          // ignore
-        }
-      }
       const next = queue.shift();
       if (!next) return;
       try {
         sb.appendBuffer(new Uint8Array(next).buffer);
       } catch {
+        diagnostics.error(VideoIssue.mseAppend);
+        diagnostics.drop(1 + queue.length);
         queue = [];
       }
     };
@@ -551,29 +584,36 @@ function MseFmp4Stage({
     const initMediaSource = (mime: string, initBytes: Uint8Array) => {
       cleanupMs();
       if (!("MediaSource" in window) || !MediaSource.isTypeSupported(mime)) {
+        diagnostics.error(VideoIssue.unsupported);
         setErrorMsg(tRef.current("stageMseUnsupported"));
         return;
       }
-      ms = new MediaSource();
-      currentUrl = URL.createObjectURL(ms);
+      const source = new MediaSource();
+      ms = source;
+      currentUrl = URL.createObjectURL(source);
       video.src = currentUrl;
-      ms.addEventListener(
+      source.addEventListener(
         "sourceopen",
         () => {
-          if (cancelled || !ms) return;
+          if (cancelled || ms !== source) return;
           try {
             sb = ms.addSourceBuffer(mime);
             sb.mode = "segments";
+            diagnostics.configured();
+            sb.addEventListener("error", () => {
+              if (ms === source) diagnostics.error(VideoIssue.mseAppend);
+            });
             sb.addEventListener("updateend", () => {
+              if (cancelled || ms !== source) return;
               trimBuffer();
               flush();
             });
-            queue.push(initBytes);
+            queue.unshift(initBytes);
             flush();
-            setConnecting(false);
             setErrorMsg(null);
-            void video.play().catch(() => {});
+            void video.play().catch(reportPlaybackError);
           } catch (err) {
+            diagnostics.error(VideoIssue.mseSetup);
             setErrorMsg(err instanceof Error ? err.message : tRef.current("stageMseError"));
           }
         },
@@ -587,6 +627,8 @@ function MseFmp4Stage({
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
       ws = new WebSocket(`${proto}//${location.host}/ws/fmp4/${encodeURIComponent(deviceId)}`);
       ws.binaryType = "arraybuffer";
+      ws.onopen = () => diagnostics.open();
+      ws.onerror = () => diagnostics.error(VideoIssue.socket);
 
       ws.onmessage = (ev) => {
         if (cancelled || !(ev.data instanceof ArrayBuffer)) return;
@@ -595,22 +637,33 @@ function MseFmp4Stage({
         if (type === 0x01) {
           const mimeLen = buf[1] ?? 0;
           const mime = new TextDecoder().decode(buf.subarray(2, 2 + mimeLen));
-          initMediaSource(mime, buf.subarray(2 + mimeLen));
+          const init = buf.subarray(2 + mimeLen);
+          diagnostics.data(init.length);
+          initMediaSource(mime, init);
         } else if (type === 0x02) {
-          if (queue.length > 45) queue = queue.slice(-4);
+          diagnostics.data(buf.length - 1, queue.length);
+          if (queue.length > 45) {
+            diagnostics.drop(queue.length - 4);
+            queue = queue.slice(-4);
+          }
           queue.push(buf.subarray(1));
           flush();
           if (video.paused && sb && sb.buffered.length > 0) {
-            void video.play().catch(() => {});
+            void video.play().catch(reportPlaybackError);
           }
         } else if (type === 0x03) {
-          resetPending = true;
-          flush();
+          diagnostics.reset();
+          setConnecting(true);
+          setErrorMsg(null);
+          cleanupMs();
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = ({ code }) => {
         if (!cancelled) {
+          diagnostics.reset(code);
+          setConnecting(true);
+          cleanupMs();
           reconnectTimer = setTimeout(connect, 2200);
         }
       };
@@ -620,6 +673,8 @@ function MseFmp4Stage({
 
     return () => {
       cancelled = true;
+      video.removeEventListener("error", reportPlaybackError);
+      diagnostics.dispose();
       if (reconnectTimer) clearTimeout(reconnectTimer);
       try {
         ws?.close();
@@ -628,7 +683,7 @@ function MseFmp4Stage({
       }
       cleanupMs();
     };
-  }, [deviceId]);
+  }, [deviceId, webCodecsUnavailable]);
 
   return (
     <>
@@ -637,43 +692,37 @@ function MseFmp4Stage({
         autoPlay
         muted
         playsInline
+        onPlaying={() => setConnecting(false)}
         className="block h-full w-full object-contain"
         style={mediaRotationStyle(rotate180, panOffset)}
       />
-      {(connecting || errorMsg) && (
-        <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 bg-neutral-950/70 text-xs text-muted-foreground">
-          {errorMsg ? (
-            <span className="text-destructive-foreground">{errorMsg}</span>
-          ) : (
-            <>
-              <Spinner className="size-4" />
-              <span>{t("stageHdStream")}</span>
-            </>
-          )}
+      {errorMsg ? (
+        <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-neutral-950 text-xs text-destructive-foreground">
+          {errorMsg}
         </div>
-      )}
+      ) : connecting && pending}
     </>
   );
 }
 
 function MjpegStage({
+  pending,
   deviceId,
+  webCodecsUnavailable,
   rotate180,
   panOffset,
   isMirrorLeader = false,
   telemetryStatus,
-  lastError,
 }: {
+  pending: React.ReactElement;
   deviceId: string;
+  webCodecsUnavailable: boolean;
   rotate180: boolean;
   panOffset?: { x: number; y: number };
   isMirrorLeader?: boolean;
   telemetryStatus?: RelayStatus;
-  lastError?: string | null;
 }): React.ReactElement {
-  const { t } = useI18n();
   const imgRef = useRef<HTMLImageElement | null>(null);
-  const [nonce, setNonce] = useState(0);
   const [loaded, setLoaded] = useState(false);
 
   useEffect(() => {
@@ -682,39 +731,24 @@ function MjpegStage({
     return registerLiveMirrorSource(deviceId, img, !isMirrorLeader);
   }, [deviceId, isMirrorLeader]);
 
+  useEffect(() => {
+    if (imgRef.current) return attachMjpegStream(imgRef.current, deviceId, setLoaded, undefined, webCodecsUnavailable);
+  }, [deviceId, webCodecsUnavailable]);
+
+  useEffect(() => {
+    if (telemetryStatus && telemetryStatus !== "streaming") setLoaded(false);
+  }, [telemetryStatus]);
+
   return (
     <>
       <img
         alt=""
-        className="block h-full w-full object-contain"
+        className={cn("block h-full w-full object-contain", !loaded && "invisible")}
         decoding="async"
-        onError={() => {
-          setLoaded(false);
-          setTimeout(() => setNonce((n) => n + 1), 2500);
-        }}
-        onLoad={() => setLoaded(true)}
         ref={imgRef}
-        src={`/api/stream/${encodeURIComponent(deviceId)}/mjpeg?v=${nonce}`}
         style={mediaRotationStyle(rotate180, panOffset)}
       />
-      {!loaded && (
-        <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 bg-neutral-950/70 text-xs text-muted-foreground">
-          {telemetryStatus === "offline" ? (
-            <span className="max-w-[85%] text-center text-muted-foreground">
-              {t("stageCameraOffline")}
-            </span>
-          ) : telemetryStatus === "error" || telemetryStatus === "encrypted" ? (
-            <span className="max-w-[85%] text-center text-destructive-foreground">
-              {lastError || t("stageStreamError")}
-            </span>
-          ) : (
-            <>
-              <Spinner className="size-4" />
-              <span>{t("stageConnecting")}</span>
-            </>
-          )}
-        </div>
-      )}
+      {!loaded && pending}
     </>
   );
 }
@@ -726,6 +760,7 @@ function MjpegStage({
  * as the mirror leader and streams the real camera once for all mirrored tiles.
  */
 function MirroredStreamStage({
+  pending,
   sourceDeviceId,
   quality,
   transport,
@@ -733,8 +768,8 @@ function MirroredStreamStage({
   rotate180,
   panOffset,
   telemetryStatus,
-  lastError,
 }: {
+  pending: React.ReactElement;
   sourceDeviceId: string;
   quality: "grid" | "hd";
   transport: GridTransport;
@@ -742,9 +777,7 @@ function MirroredStreamStage({
   rotate180: boolean;
   panOffset?: { x: number; y: number };
   telemetryStatus?: RelayStatus;
-  lastError?: string | null;
 }): React.ReactElement {
-  const { t } = useI18n();
   const tokenRef = useRef<symbol>(Symbol("mirror-stage"));
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [isLeader, setIsLeader] = useState(false);
@@ -814,10 +847,10 @@ function MirroredStreamStage({
     if (useWebCodecs) {
       return (
         <MediabunnyTsStage
+          pending={pending}
           deviceId={sourceDeviceId}
           isMirrorLeader
           keyframeOnly={quality === "grid" && targetFps <= 1}
-          lastError={lastError}
           onFallback={() => setFallbackActive(true)}
           panOffset={panOffset}
           quality={quality}
@@ -830,7 +863,9 @@ function MirroredStreamStage({
     if (quality === "hd") {
       return (
         <MseFmp4Stage
+          pending={pending}
           deviceId={sourceDeviceId}
+          webCodecsUnavailable={transport === "webcodecs" && !fallbackActive}
           isMirrorLeader
           panOffset={panOffset}
           rotate180={rotate180}
@@ -839,9 +874,10 @@ function MirroredStreamStage({
     }
     return (
       <MjpegStage
+        pending={pending}
         deviceId={sourceDeviceId}
+        webCodecsUnavailable={transport === "webcodecs" && !fallbackActive}
         isMirrorLeader
-        lastError={lastError}
         panOffset={panOffset}
         rotate180={rotate180}
         telemetryStatus={telemetryStatus}
@@ -856,12 +892,7 @@ function MirroredStreamStage({
         ref={canvasRef}
         style={mediaRotationStyle(rotate180, panOffset)}
       />
-      {!hasFrame && (
-        <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 bg-neutral-950/70 text-xs text-muted-foreground">
-          <Spinner className="size-4" />
-          <span>{t("stageConnecting")}</span>
-        </div>
-      )}
+      {!hasFrame && pending}
     </>
   );
 }

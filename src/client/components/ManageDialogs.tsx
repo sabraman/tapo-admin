@@ -64,11 +64,13 @@ import { toastManager } from "@/components/ui/toast";
 import { cameraLabel, findCameraStore, isCameraOnline } from "@/lib/api";
 import {
   ffmpegInstallButtonLabel,
+  formatDuration,
   formatRelayLog,
   formatTsTime,
   relayStatusMeta,
   useI18n,
 } from "@/lib/i18n";
+import { exportDiagnostics, type useDiagnostics } from "@/lib/use-diagnostics";
 import { cn } from "@/lib/utils";
 import type {
   AppUpdateState,
@@ -316,6 +318,65 @@ export function StoreFormDialog({
 /* System, Settings, Stores & Diagnostics Dialog                              */
 /* -------------------------------------------------------------------------- */
 
+function DiagnosticsControls({
+  status, changing, error, toggle,
+}: ReturnType<typeof useDiagnostics>): React.ReactElement {
+  const { lang, t } = useI18n();
+  const [exporting, setExporting] = useState(false);
+  const active = status?.active;
+
+  async function saveLog() {
+    if (!status?.id) return;
+    setExporting(true);
+    try {
+      await exportDiagnostics(status.id);
+    } catch {
+      toastManager.add({ title: t("diagnosticsExportError"), type: "error" });
+    } finally {
+      setExporting(false);
+    }
+  }
+
+  return (
+    <Card>
+      <CardPanel className="flex flex-col gap-3 p-4">
+        <p className="text-sm leading-relaxed text-muted-foreground">{t("diagnosticsNotice")}</p>
+        {status?.id && (
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs tabular-nums">
+            <Badge variant={active ? "info" : "secondary"}>
+              {active ? t("diagnosticsActive") : t("diagnosticsEnded")}
+              {active && <span>· {formatDuration(Math.max(0, (status.endsAt - Date.now()) / 1000), lang)}</span>}
+            </Badge>
+            <span>{t("diagnosticsCode")} <code className="select-all font-semibold">{status.id}</code></span>
+            <span>{t("diagnosticsSent")} {status.sent}</span>
+            {status.dropped > 0 && <span>{t("diagnosticsDropped")} {status.dropped}</span>}
+          </div>
+        )}
+        {(status?.failed || (status && !active && status.pending > 0)) && (
+          <p className="text-sm text-warning-foreground" role="status">{t("diagnosticsFailed")}</p>
+        )}
+        {error && <p className="text-sm text-destructive-foreground" role="alert">{t("diagnosticsError")}</p>}
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            disabled={!active && exporting}
+            loading={changing || (!status && !error)}
+            onClick={() => void toggle()}
+            variant={active ? "destructive-outline" : "default"}
+          >
+            {!status && error ? t("archiveRetryPlay") : active ? t("diagnosticsStop") : t("diagnosticsStart")}
+          </Button>
+          {status?.id && (
+            <Button disabled={changing} loading={exporting} onClick={() => void saveLog()} variant="outline">
+              <DownloadIcon aria-hidden="true" />
+              {t("diagnosticsExport")}
+            </Button>
+          )}
+        </div>
+      </CardPanel>
+    </Card>
+  );
+}
+
 interface SystemSettingsDialogProps {
   open: boolean;
   initialTab?: "stream" | "stores" | "diagnostics" | "account";
@@ -326,6 +387,7 @@ interface SystemSettingsDialogProps {
   settings: DashboardSettings;
   logs: RelayEventLog[];
   capabilities?: RuntimeCapabilities;
+  diagnostics: ReturnType<typeof useDiagnostics>;
   ffmpegInstall?: FfmpegInstallState;
   updateState?: AppUpdateState;
   accessRequired?: boolean;
@@ -353,6 +415,7 @@ export function SystemSettingsDialog({
   settings,
   logs,
   capabilities,
+  diagnostics,
   ffmpegInstall,
   updateState,
   accessRequired = false,
@@ -802,6 +865,7 @@ export function SystemSettingsDialog({
 
               {/* Tab 3: Hidden Technical Diagnostics & Relay Logs */}
               <TabsPanel className="flex flex-col gap-4" value="diagnostics">
+                {capabilities?.desktopApp && <DiagnosticsControls {...diagnostics} />}
                 <div className="flex items-center gap-2 text-sm font-medium">
                   <ActivityIcon aria-hidden="true" className="size-4 text-muted-foreground" />
                   <span>{t("telemetryTitle")}</span>
@@ -822,13 +886,19 @@ export function SystemSettingsDialog({
                   <TableBody>
                     {cameras.map((cam) => {
                       const camTelemetry = telemetry[cam.deviceId];
+                      const cameraNumber = diagnostics.status?.cameraNumbers[cam.deviceId];
                       const meta = relayStatusMeta(
                         isCameraOnline(cam, camTelemetry) ? camTelemetry?.status : "offline",
                         lang,
                       );
                       return (
                         <TableRow key={cam.deviceId}>
-                          <TableCell className="font-medium">{cameraLabel(cam)}</TableCell>
+                          <TableCell className="font-medium">
+                            {cameraNumber != null && (
+                              <Badge className="mr-2 font-mono" variant="outline">#{cameraNumber}</Badge>
+                            )}
+                            {cameraLabel(cam)}
+                          </TableCell>
                           <TableCell className="font-mono text-xs text-muted-foreground">
                             {cam.deviceModel} {cam.deviceHwVer} · {cam.fwVer.split(" ")[0]}
                           </TableCell>
@@ -965,7 +1035,7 @@ export function SystemSettingsDialog({
                           <span className="text-muted-foreground text-xs">
                             {t("updateCurrentVersion", {
                               version:
-                                updateState?.currentVersion ?? capabilities?.appVersion ?? "0.2.4",
+                                updateState?.currentVersion ?? capabilities?.appVersion ?? "0.2.5",
                             })}
                           </span>
                         </div>

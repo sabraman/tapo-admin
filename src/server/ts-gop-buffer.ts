@@ -103,10 +103,20 @@ export class TsGopBuffer {
   private pmtPacket: Buffer | null = null;
   private pmtPid: number | null = null;
   private videoPid: number | null = null;
+  private videoInChunk = false;
   private gopPackets: Buffer[] = [];
   private gopBytes = 0;
 
+  get hasVideoPayload(): boolean {
+    return this.videoInChunk;
+  }
+
+  get hasKeyframe(): boolean {
+    return this.gopPackets.length > 0;
+  }
+
   feed(chunk: Uint8Array): Buffer {
+    this.videoInChunk = false;
     const incoming = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     const buf: Buffer = this.remainder.length > 0 ? Buffer.concat([this.remainder, incoming]) : incoming;
     const aligned: Buffer[] = [];
@@ -171,6 +181,7 @@ export class TsGopBuffer {
     }
 
     if (this.videoPid === null || pid !== this.videoPid) return;
+    if (payloadOffset !== null) this.videoInChunk = true;
 
     let isKeyframeStart = hasRandomAccessIndicator(pkt);
     if (!isKeyframeStart && pusi && payloadOffset !== null) {
@@ -202,6 +213,7 @@ export class TsGopBuffer {
     this.pmtPacket = null;
     this.pmtPid = null;
     this.videoPid = null;
+    this.videoInChunk = false;
     this.gopPackets = [];
     this.gopBytes = 0;
   }

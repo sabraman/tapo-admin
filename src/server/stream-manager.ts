@@ -1,4 +1,5 @@
 import type tls from "node:tls";
+import { setTimeout as delay } from "node:timers/promises";
 import { type ServerMessageKey, tServer } from "../shared/i18n";
 import type {
   CameraMeta,
@@ -11,6 +12,9 @@ import type {
   StreamQuality,
 } from "../shared/types";
 import { findFfmpegBinary } from "./config";
+import {
+  createLiveRelayDemuxer, LiveRelayStarts, LiveRelayTrace, type RelayDiagnosis, RelayEnd, relayRetryDelayMs,
+} from "./live-relay";
 import { MulawTsExtractor } from "./mulaw-extractor";
 import {
   createRelayPartDemuxer,
@@ -26,6 +30,9 @@ export type Fmp4Listener = (kind: "init" | "frag" | "reset", payload: Buffer, mi
 export type TsListener = (kind: "chunk" | "reset", payload: Buffer) => void;
 export type AudioListener = (mp3Chunk: Buffer) => void;
 export type RawAudioListener = (mulawChunk: Buffer) => void;
+
+type FfmpegProcess = Bun.Subprocess<"pipe", "pipe", "ignore">;
+enum FfmpegKind { Jpeg = 1, Fmp4 = 2, Audio = 3 }
 
 function extractAvcCodecMime(moov: Buffer): string {
   const idx = moov.indexOf(Buffer.from("avcC"));
@@ -49,15 +56,21 @@ class CameraWorker {
   private tsGop = new TsGopBuffer();
 
   private activeSocket: tls.TLSSocket | null = null;
-  private mjpegProc: Bun.Subprocess<"pipe", "pipe", "ignore"> | null = null;
-  private fmp4Proc: Bun.Subprocess<"pipe", "pipe", "ignore"> | null = null;
-  private audioProc: Bun.Subprocess<"pipe", "pipe", "ignore"> | null = null;
+  private mjpegProc: FfmpegProcess | null = null;
+  private fmp4Proc: FfmpegProcess | null = null;
+  private audioProc: FfmpegProcess | null = null;
+  private stoppedProcs = new WeakSet<FfmpegProcess>();
+  private ffmpegMissing = false;
+  private mjpegRetryAt = 0;
+  private fmp4RetryAt = 0;
 
   private running = false;
   private playbackHolds = 0;
   private loopPromise: Promise<void> | null = null;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
-  private abortCurrentRelay: (() => void) | null = null;
+  private attempt: AbortController | null = null;
+  private attemptId = 0;
+  private trace?: LiveRelayTrace;
 
   private initSegment: Buffer | null = null;
   private initMime = 'video/mp4; codecs="avc1.640028"';
@@ -86,6 +99,8 @@ class CameraWorker {
     private getFfmpegPath: () => string | null,
     private getLang: () => ResolvedLanguage,
     private client: TapoCloudClient,
+    private starts: LiveRelayStarts,
+    private videoTimeoutMs: number,
     private onUpdate: () => void,
     private onLog: (
       level: RelayEventLog["level"],
@@ -95,6 +110,7 @@ class CameraWorker {
       messageParams?: Record<string, string | number>,
     ) => void,
     private onAuthExpired: () => Promise<boolean>,
+    private diagnose?: RelayDiagnosis,
   ) {}
 
   private pushKeyedLog(
@@ -113,7 +129,19 @@ class CameraWorker {
     return this.device;
   }
 
+  private getOutputError(): string | null {
+    if (this.status !== "streaming") return null;
+    if (this.ffmpegMissing && (this.mjpegListeners.size || this.fmp4Listeners.size || this.audioListeners.size)) {
+      return tServer(this.getLang(), "ffmpeg_missing");
+    }
+    if ((this.mjpegListeners.size && this.mjpegRetryAt) || (this.fmp4Listeners.size && this.fmp4RetryAt)) {
+      return tServer(this.getLang(), "stream_decoder_error");
+    }
+    return null;
+  }
+
   getTelemetry(): CameraTelemetry {
+    const outputError = this.getOutputError();
     const mode: StreamMode =
       this.fmp4Listeners.size > 0 || this.tsHdListeners.size > 0
         ? "focus_hd"
@@ -122,7 +150,7 @@ class CameraWorker {
           : "off";
     return {
       deviceId: this.device.deviceId,
-      status: this.status,
+      status: outputError ? "error" : this.status,
       mode,
       resolution: this.currentResolution,
       gridFps: this.getSettings().gridFps,
@@ -137,7 +165,7 @@ class CameraWorker {
       connectLatencyMs: this.connectLatencyMs,
       lastFrameAt: this.lastFrameAt,
       reconnects: this.reconnects,
-      lastError: this.lastError,
+      lastError: outputError || this.lastError,
     };
   }
 
@@ -151,28 +179,37 @@ class CameraWorker {
   }
 
   addMjpegListener(fn: MjpegListener): () => void {
-    if (this.latestJpeg) fn(this.latestJpeg);
     this.mjpegListeners.add(fn);
     this.ensureRunning();
+    if (this.latestJpeg && Date.now() - this.latestJpegAt < 5000) fn(this.latestJpeg);
     return () => {
       this.mjpegListeners.delete(fn);
+      if (this.mjpegListeners.size === 0) {
+        this.stopProc(this.mjpegProc);
+        this.mjpegProc = null;
+      }
       this.scheduleIdleStop();
       this.onUpdate();
     };
   }
 
   addFmp4Listener(fn: Fmp4Listener): () => void {
-    const needsUpgrade = this.fmp4Listeners.size === 0 && this.tsHdListeners.size === 0;
+    const needsUpgrade = this.running && this.currentResolution !== "HD";
     this.fmp4Listeners.add(fn);
     if (this.initSegment && (!this.running || this.currentResolution === "HD")) {
       fn("init", this.initSegment, this.initMime);
     }
     this.ensureRunning();
-    if (needsUpgrade && this.running && this.currentResolution !== "HD") {
+    if (needsUpgrade) {
       this.interruptRelay();
     }
     return () => {
       this.fmp4Listeners.delete(fn);
+      if (!this.fmp4Listeners.size) {
+        this.stopProc(this.fmp4Proc);
+        this.fmp4Proc = null;
+        this.initSegment = null;
+      }
       this.reconcileResolutionOrStop();
       this.onUpdate();
     };
@@ -233,7 +270,7 @@ class CameraWorker {
     if (this.mjpegListeners.size > 0 && this.running) {
       this.stopProc(this.mjpegProc);
       this.mjpegProc = null;
-      this.startMjpegDecoder();
+      this.mjpegRetryAt = 0;
     }
     if (this.running && this.desiredResolution() !== this.currentResolution) {
       this.interruptRelay();
@@ -280,22 +317,22 @@ class CameraWorker {
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;
+      if (this.currentResolution !== this.desiredResolution()) this.interruptRelay();
     }
     this.running = true;
     if (!this.loopPromise) {
       this.loopPromise = this.runLoop().finally(() => {
         this.loopPromise = null;
-        this.running = false;
         this.killAllProcs();
-        this.status = "idle";
+        this.tsRing = [];
+        this.tsRingBytes = 0;
+        const restart = this.running && this.playbackHolds === 0 && this.hasAnyListeners();
+        this.running = false;
+        if (this.status !== "error" || !this.hasAnyListeners()) this.status = "idle";
         this.kbps = 0;
         this.onUpdate();
         // If a listener arrived while the previous loop was tearing down, start cleanly.
-        if (this.playbackHolds === 0 && this.hasAnyListeners()) {
-          queueMicrotask(() => {
-            if (this.playbackHolds === 0 && this.hasAnyListeners()) this.ensureRunning();
-          });
-        }
+        if (restart) this.ensureRunning();
       });
     }
     this.onUpdate();
@@ -329,6 +366,11 @@ class CameraWorker {
 
   private scheduleIdleStop(): void {
     if (this.hasAnyListeners()) return;
+    if (!this.activeSocket || this.status !== "streaming") {
+      this.running = false;
+      this.interruptRelay();
+      return;
+    }
     if (this.idleTimer) clearTimeout(this.idleTimer);
     this.idleTimer = setTimeout(() => {
       this.idleTimer = null;
@@ -340,13 +382,7 @@ class CameraWorker {
   }
 
   private interruptRelay(): void {
-    this.abortCurrentRelay?.();
-    try {
-      this.activeSocket?.destroy();
-    } catch {
-      // socket already torn down
-    }
-    this.activeSocket = null;
+    this.attempt?.abort();
   }
 
   private desiredResolution(): StreamQuality {
@@ -356,36 +392,51 @@ class CameraWorker {
 
   private async runLoop(): Promise<void> {
     let firstAttempt = true;
+    let failures = 0;
     while (this.running && this.playbackHolds === 0 && this.hasAnyListeners()) {
-      const creds = this.getCreds();
-      if (!creds) {
-        this.status = "error";
-        this.lastError = tServer(this.getLang(), "login_required_for_stream");
-        this.onUpdate();
-        break;
-      }
-
-      if (!firstAttempt) {
-        this.reconnects += 1;
-        this.status = "reconnecting";
-        this.onUpdate();
-      } else {
-        this.status = "connecting";
-        this.onUpdate();
-      }
+      if (!firstAttempt) this.reconnects += 1;
+      this.status = firstAttempt ? "connecting" : "reconnecting";
+      this.onUpdate();
       firstAttempt = false;
 
+      const attempt = new AbortController();
+      this.attempt = attempt;
+      const trace = this.diagnose && new LiveRelayTrace(this.diagnose, this.device.deviceId, ++this.attemptId, () => {
+        const { subscribers, audioSubscribers } = this.getTelemetry();
+        return { subscribers, audioSubscribers };
+      });
+      this.trace = trace;
+      trace?.emit("relay_queue", { depth: this.starts.depth });
       try {
-        await this.runSingleRelay(creds.baseUrl, creds.token);
+        const release = await this.starts.acquire(attempt.signal);
+        try {
+          if (attempt.signal.aborted || !this.hasAnyListeners()) continue;
+          trace?.start(this.desiredResolution() === "HD");
+          const creds = this.getCreds();
+          if (!creds) {
+            trace?.end(RelayEnd.NoCredentials);
+            this.running = false;
+            this.status = "error";
+            this.lastError = tServer(this.getLang(), "login_required_for_stream");
+            break;
+          }
+          await this.runSingleRelay(creds.baseUrl, creds.token, attempt.signal, () => {
+            release();
+            failures = 0;
+          });
+        } finally {
+          release();
+        }
         this.lastError = null;
       } catch (err) {
-        if (this.playbackHolds > 0 || !this.running) break;
+        if (attempt.signal.aborted || !this.running || !this.hasAnyListeners()) continue;
+        trace?.end(RelayEnd.Unexpected, err);
         const msg = err instanceof Error ? err.message : String(err);
         this.lastError = msg;
         if (err instanceof TapoCloudError && err.isAuthError) {
           this.pushKeyedLog("warn", "stream_token_refresh", { alias: this.device.alias });
           const refreshed = await this.onAuthExpired();
-          if (refreshed) continue;
+          if (refreshed || attempt.signal.aborted) continue;
         }
         if (err instanceof TapoCloudError && (err.code === -40401 || err.code === -40406)) {
           this.status = "offline";
@@ -395,29 +446,61 @@ class CameraWorker {
           this.status = "error";
         }
         this.kbps = 0;
-        this.onLog("error", `${this.device.alias}: ${msg}`, this.device.deviceId);
+        const retryMs = relayRetryDelayMs(++failures);
+        trace?.emit("relay_retry", { failures, retryMs });
+        this.pushKeyedLog("error", "stream_retry", {
+          alias: this.device.alias,
+          error: msg,
+          seconds: Math.ceil(retryMs / 1000),
+        });
         this.onUpdate();
-        if (!this.running || !this.hasAnyListeners()) break;
-        await Bun.sleep(2500);
+        await delay(retryMs, undefined, { signal: attempt.signal }).catch(() => {});
+      } finally {
+        trace?.end(RelayEnd.Intended);
+        this.trace = undefined;
+        this.attempt = null;
       }
     }
   }
 
-  private async runSingleRelay(baseUrl: string, token: string): Promise<void> {
+  private async runSingleRelay(
+    baseUrl: string,
+    token: string,
+    signal: AbortSignal,
+    onVideo: () => void,
+  ): Promise<void> {
     const resolution = this.desiredResolution();
     this.currentResolution = resolution;
+    this.connectLatencyMs = null;
+    this.lastFrameAt = null;
+    this.bytesWindow = 0;
     const tStart = Date.now();
+    this.lastKbpsSampleAt = tStart;
     this.pushKeyedLog("info", "stream_connecting", {
       alias: this.device.alias,
       resolution,
     });
 
-    const target = await this.client.requestRelay(baseUrl, token, this.device, {
-      resolution,
-      streamType: 0,
-    });
+    const trace = this.trace;
+    let status = 0;
+    let target;
+    try {
+      target = await this.client.requestRelay(baseUrl, token, this.device, {
+        resolution, streamType: 0, signal,
+        onHttpStatus: (value) => { status = value; },
+      });
+      trace?.allocation(tStart, status);
+    } catch (error) {
+      trace?.allocation(tStart, status, error);
+      if (!signal.aborted) {
+        const timedOut = (error as Error | undefined)?.name === "TimeoutError";
+        trace?.end(timedOut ? RelayEnd.AllocationTimeout : RelayEnd.Cloud, error);
+      }
+      throw error;
+    }
 
     if (
+      signal.aborted ||
       this.playbackHolds > 0 ||
       !this.running ||
       !this.hasAnyListeners() ||
@@ -428,16 +511,18 @@ class CameraWorker {
 
     this.tsGop.reset();
     const extractor = new MulawTsExtractor();
-    if (this.mjpegListeners.size > 0 && !this.mjpegProc) this.startMjpegDecoder();
-    if (this.fmp4Listeners.size > 0 && !this.fmp4Proc) this.startFmp4Muxer();
-    if (this.audioListeners.size > 0 && !this.audioProc) this.startAudioEncoder();
 
     await new Promise<void>((resolve, reject) => {
       let settled = false;
-      const done = (err?: Error) => {
+      const done = (reason: RelayEnd, err?: Error) => {
         if (settled) return;
         settled = true;
-        this.abortCurrentRelay = null;
+        trace?.end(reason, err);
+        clearTimeout(videoTimeout);
+        signal.removeEventListener("abort", abort);
+        this.latestJpeg = null;
+        this.initSegment = null;
+        this.kbps = 0;
         if (this.activeSocket === sock) this.activeSocket = null;
         try {
           sock.destroy();
@@ -445,7 +530,6 @@ class CameraWorker {
           // ignore
         }
         if (this.fmp4Listeners.size > 0) {
-          this.initSegment = null;
           for (const fn of this.fmp4Listeners) fn("reset", Buffer.alloc(0));
         }
         if (this.tsGridListeners.size > 0 || this.tsHdListeners.size > 0) {
@@ -463,14 +547,31 @@ class CameraWorker {
       };
 
       const sock = this.client.openRelayTls(target, this.device.deviceModel);
+      trace?.observe(sock);
       this.activeSocket = sock;
-      this.abortCurrentRelay = () => done();
+      const abort = () => done(RelayEnd.Intended);
+      signal.addEventListener("abort", abort, { once: true });
+      // The socket timeout alone never fires if only control messages or audio arrive.
+      const videoTimeout = setTimeout(
+        () => done(RelayEnd.VideoTimeout, new Error(tServer(this.getLang(), "stream_video_timeout"))),
+        this.videoTimeoutMs,
+      );
 
-      let gotFirstChunk = false;
-      const demux = createRelayPartDemuxer((_hdrs, payload) => {
-        if (!gotFirstChunk) {
-          gotFirstChunk = true;
-          this.connectLatencyMs = Date.now() - tStart;
+      let gotVideo = false;
+      const demux = createLiveRelayDemuxer(sock, (payload) => {
+        if (settled) return;
+        const alignedTs = this.tsGop.feed(payload);
+        if (!alignedTs.length) return;
+        const now = Date.now();
+        trace?.media(alignedTs.length, this.tsGop.hasVideoPayload, this.tsGop.hasKeyframe, now);
+        if (this.tsGop.hasVideoPayload) {
+          this.lastFrameAt = now;
+          videoTimeout.refresh();
+        }
+        if (!gotVideo && this.tsGop.hasVideoPayload) {
+          gotVideo = true;
+          onVideo();
+          this.connectLatencyMs = now - tStart;
           this.status = "streaming";
           this.lastError = null;
           this.pushKeyedLog("info", "stream_started", {
@@ -481,10 +582,8 @@ class CameraWorker {
           this.onUpdate();
         }
 
-        this.bytesTotal += payload.length;
-        this.bytesWindow += payload.length;
-        const now = Date.now();
-        this.lastFrameAt = now;
+        this.bytesTotal += alignedTs.length;
+        this.bytesWindow += alignedTs.length;
         const elapsedMs = now - this.lastKbpsSampleAt;
         if (elapsedMs >= 1000) {
           this.kbps = Math.round((this.bytesWindow * 8) / elapsedMs);
@@ -493,48 +592,48 @@ class CameraWorker {
           this.onUpdate();
         }
 
-        this.pushRollingTs(payload);
-        const alignedTs = this.tsGop.feed(payload);
+        this.pushRollingTs(alignedTs);
 
-        if (alignedTs.length > 0 && (this.tsGridListeners.size > 0 || this.tsHdListeners.size > 0)) {
-          for (const fn of this.tsGridListeners) fn("chunk", alignedTs);
-          for (const fn of this.tsHdListeners) fn("chunk", alignedTs);
-        }
+        for (const fn of this.tsGridListeners) fn("chunk", alignedTs);
+        for (const fn of this.tsHdListeners) fn("chunk", alignedTs);
 
-        if (this.mjpegListeners.size > 0 && !this.mjpegProc) this.startMjpegDecoder();
-        if (this.fmp4Listeners.size > 0 && !this.fmp4Proc) this.startFmp4Muxer();
+        if (this.mjpegListeners.size && !this.mjpegProc && now >= this.mjpegRetryAt) this.startMjpegDecoder();
+        if (this.fmp4Listeners.size && !this.fmp4Proc && now >= this.fmp4RetryAt) this.startFmp4Muxer();
         if (this.audioListeners.size > 0 && !this.audioProc) this.startAudioEncoder();
 
-        this.writeToProc(this.mjpegProc, payload);
-        this.writeToProc(this.fmp4Proc, payload);
+        this.writeToProc(this.mjpegProc, alignedTs);
+        this.writeToProc(this.fmp4Proc, alignedTs);
 
         if (this.audioProc || this.rawAudioListeners.size > 0) {
-          const mulaw = extractor.feed(payload);
+          const mulaw = extractor.feed(alignedTs);
           if (mulaw.length > 0) {
             if (this.audioProc) this.writeToProc(this.audioProc, mulaw);
             for (const fn of this.rawAudioListeners) fn(mulaw);
           }
         }
-      }, this.getLang);
+      }, this.getLang, trace);
 
       sock.on("data", (chunk: Buffer) => {
+        if (settled) return;
         try {
           const res = demux(chunk);
           if (res.encrypted) {
-            done(new TapoCloudError(tServer(this.getLang(), "stream_encrypted")));
+            done(RelayEnd.Encrypted, new TapoCloudError(tServer(this.getLang(), "stream_encrypted")));
           }
         } catch (err) {
-          done(err instanceof Error ? err : new Error(String(err)));
+          const reason = trace?.httpStatus && trace.httpStatus !== 200 ? RelayEnd.Http
+            : err instanceof TapoCloudError ? RelayEnd.Control : RelayEnd.Unexpected;
+          done(reason, err instanceof Error ? err : new Error(String(err)));
         }
       });
 
-      sock.on("timeout", () => done(new Error(tServer(this.getLang(), "stream_timeout"))));
-      sock.on("error", (err) => done(err));
+      sock.on("timeout", () => done(RelayEnd.SocketTimeout, new Error(tServer(this.getLang(), "stream_timeout"))));
+      sock.on("error", (err) => done(RelayEnd.Transport, err));
       sock.on("close", () => {
         if (!this.running || !this.hasAnyListeners()) {
-          done();
+          done(RelayEnd.Intended);
         } else {
-          done(new Error(tServer(this.getLang(), "stream_closed")));
+          done(RelayEnd.Remote, new Error(tServer(this.getLang(), "stream_closed")));
         }
       });
     });
@@ -549,7 +648,30 @@ class CameraWorker {
     }
   }
 
-  private writeToProc(proc: Bun.Subprocess<"pipe", "pipe", "ignore"> | null, data: Uint8Array): void {
+  private spawnFfmpeg(kind: FfmpegKind, args: string[]) {
+    const trace = this.trace;
+    const started = Date.now();
+    trace?.emit("relay_ffmpeg_start", { kind, ms: 0 });
+    let proc: FfmpegProcess;
+    try {
+      proc = Bun.spawn(args, { stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+    } catch (error) {
+      trace?.emit("relay_ffmpeg_exit", { kind, ms: Date.now() - started, intended: 0, code: -1 });
+      throw error;
+    }
+    if (trace) {
+      const onExit = (code: number) => trace.emit("relay_ffmpeg_exit", {
+        kind, ms: Date.now() - started, intended: Number(this.stoppedProcs.has(proc)), code,
+      });
+      void proc.exited.then(onExit, () => onExit(-1));
+    }
+    const firstOutput = trace && ((bytes: number) => {
+      trace.emit("relay_ffmpeg_output", { kind, ms: Date.now() - started, bytes });
+    });
+    return { proc, firstOutput };
+  }
+
+  private writeToProc(proc: FfmpegProcess | null, data: Uint8Array): void {
     if (!proc || proc.killed) return;
     try {
       proc.stdin.write(data);
@@ -558,8 +680,9 @@ class CameraWorker {
     }
   }
 
-  private stopProc(proc: Bun.Subprocess<"pipe", "pipe", "ignore"> | null): void {
+  private stopProc(proc: FfmpegProcess | null): void {
     if (!proc) return;
+    if (this.diagnose && !proc.killed) this.stoppedProcs.add(proc);
     try {
       proc.stdin.end();
     } catch {
@@ -583,15 +706,13 @@ class CameraWorker {
 
   private requireFfmpegOrLog(): string | null {
     const bin = this.getFfmpegPath();
-    if (bin) return bin;
-    const msg = tServer(this.getLang(), "ffmpeg_missing");
-    if (this.lastError !== msg) {
-      this.lastError = msg;
-      this.status = "error";
-      this.pushKeyedLog("error", "ffmpeg_missing");
+    const missing = !bin;
+    if (this.ffmpegMissing !== missing) {
+      this.ffmpegMissing = missing;
+      if (missing) this.pushKeyedLog("error", "ffmpeg_missing");
       this.onUpdate();
     }
-    return null;
+    return bin;
   }
 
   private startMjpegDecoder(): void {
@@ -629,12 +750,12 @@ class CameraWorker {
       "mjpeg",
       "pipe:1",
     ];
-    const proc = Bun.spawn(args, { stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+    const { proc, firstOutput } = this.spawnFfmpeg(FfmpegKind.Jpeg, args);
     this.mjpegProc = proc;
-    void this.readJpegStream(proc);
+    void this.readJpegStream(proc, firstOutput);
   }
 
-  private async readJpegStream(proc: Bun.Subprocess<"pipe", "pipe", "ignore">): Promise<void> {
+  private async readJpegStream(proc: FfmpegProcess, firstOutput?: (bytes: number) => void): Promise<void> {
     let buf = Buffer.alloc(0);
     const reader = proc.stdout.getReader();
     try {
@@ -656,9 +777,15 @@ class CameraWorker {
             break;
           }
           const frame = Buffer.from(buf.subarray(start, end + 2));
+          firstOutput?.(frame.length);
+          firstOutput = undefined;
           buf = buf.subarray(end + 2);
           this.latestJpeg = frame;
           this.latestJpegAt = Date.now();
+          if (this.mjpegRetryAt) {
+            this.mjpegRetryAt = 0;
+            this.onUpdate();
+          }
           for (const fn of this.mjpegListeners) fn(frame);
         }
       }
@@ -666,6 +793,12 @@ class CameraWorker {
       // stream terminated
     } finally {
       reader.releaseLock();
+      if (this.mjpegProc === proc) {
+        this.mjpegProc = null;
+        this.latestJpeg = null;
+        this.mjpegRetryAt = Date.now() + 5000;
+        this.onUpdate();
+      }
     }
   }
 
@@ -673,7 +806,8 @@ class CameraWorker {
     const bin = this.requireFfmpegOrLog();
     if (!bin) return;
     this.initSegment = null;
-    const proc = Bun.spawn(
+    const { proc, firstOutput } = this.spawnFfmpeg(
+      FfmpegKind.Fmp4,
       [
         bin,
         "-hide_banner",
@@ -708,13 +842,12 @@ class CameraWorker {
         "mp4",
         "pipe:1",
       ],
-      { stdin: "pipe", stdout: "pipe", stderr: "ignore" },
     );
     this.fmp4Proc = proc;
-    void this.readFmp4Stream(proc);
+    void this.readFmp4Stream(proc, firstOutput);
   }
 
-  private async readFmp4Stream(proc: Bun.Subprocess<"pipe", "pipe", "ignore">): Promise<void> {
+  private async readFmp4Stream(proc: FfmpegProcess, firstOutput?: (bytes: number) => void): Promise<void> {
     let buf = Buffer.alloc(0);
     let ftypBox: Buffer | null = null;
     let pendingMoof: Buffer | null = null;
@@ -740,11 +873,17 @@ class CameraWorker {
             const init = ftypBox ? Buffer.concat([ftypBox, box]) : box;
             this.initSegment = init;
             this.initMime = extractAvcCodecMime(box);
+            if (this.fmp4RetryAt) {
+              this.fmp4RetryAt = 0;
+              this.onUpdate();
+            }
             for (const fn of this.fmp4Listeners) fn("init", init, this.initMime);
           } else if (boxType === "moof") {
             pendingMoof = box;
           } else if (boxType === "mdat" && pendingMoof) {
             const frag = Buffer.concat([pendingMoof, box]);
+            firstOutput?.(frag.length);
+            firstOutput = undefined;
             pendingMoof = null;
             for (const fn of this.fmp4Listeners) fn("frag", frag);
           } else if (this.initSegment) {
@@ -756,13 +895,21 @@ class CameraWorker {
       // stream terminated
     } finally {
       reader.releaseLock();
+      if (this.fmp4Proc === proc) {
+        this.fmp4Proc = null;
+        this.initSegment = null;
+        this.fmp4RetryAt = Date.now() + 5000;
+        for (const fn of this.fmp4Listeners) fn("reset", Buffer.alloc(0));
+        this.onUpdate();
+      }
     }
   }
 
   private startAudioEncoder(): void {
     const bin = this.requireFfmpegOrLog();
     if (!bin) return;
-    const proc = Bun.spawn(
+    const { proc, firstOutput } = this.spawnFfmpeg(
+      FfmpegKind.Audio,
       [
         bin,
         "-hide_banner",
@@ -786,13 +933,12 @@ class CameraWorker {
         "mp3",
         "pipe:1",
       ],
-      { stdin: "pipe", stdout: "pipe", stderr: "ignore" },
     );
     this.audioProc = proc;
-    void this.readAudioStream(proc);
+    void this.readAudioStream(proc, firstOutput);
   }
 
-  private async readAudioStream(proc: Bun.Subprocess<"pipe", "pipe", "ignore">): Promise<void> {
+  private async readAudioStream(proc: FfmpegProcess, firstOutput?: (bytes: number) => void): Promise<void> {
     const reader = proc.stdout.getReader();
     try {
       while (true) {
@@ -800,6 +946,8 @@ class CameraWorker {
         if (done) break;
         if (this.audioProc !== proc) break;
         const chunk = Buffer.from(value);
+        firstOutput?.(chunk.length);
+        firstOutput = undefined;
         for (const fn of this.audioListeners) fn(chunk);
       }
     } catch {
@@ -811,6 +959,9 @@ class CameraWorker {
 }
 
 export class StreamManager {
+  private starts = new LiveRelayStarts();
+  private readonly diagnose?: RelayDiagnosis;
+  private readonly videoTimeoutMs: number;
   private workers = new Map<string, CameraWorker>();
   private eventListeners = new Set<(ev: { type: "telemetry" | "log"; data: unknown }) => void>();
   private logs: RelayEventLog[] = [];
@@ -827,6 +978,8 @@ export class StreamManager {
     options?: {
       ffmpegPath?: string | null | (() => string | null);
       getLang?: () => ResolvedLanguage;
+      videoTimeoutMs?: number;
+      diagnose?: RelayDiagnosis;
     },
   ) {
     if (typeof options?.ffmpegPath === "function") {
@@ -839,6 +992,8 @@ export class StreamManager {
       this.getFfmpegPath = () => detected;
     }
     this.getLang = options?.getLang ?? (() => "en");
+    this.videoTimeoutMs = options?.videoTimeoutMs ?? 22_000;
+    this.diagnose = options?.diagnose;
   }
 
   registerCleanup(cleanup: () => void): () => void {
@@ -870,10 +1025,13 @@ export class StreamManager {
             this.getFfmpegPath,
             this.getLang,
             this.client,
+            this.starts,
+            this.videoTimeoutMs,
             () => this.emitTelemetry(),
             (level, msg, devId, messageKey, messageParams) =>
               this.pushLog(level, msg, devId, messageKey, messageParams),
             this.onAuthExpired,
+            this.diagnose,
           ),
         );
       }

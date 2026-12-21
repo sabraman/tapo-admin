@@ -448,7 +448,7 @@ function parsePresetsFromResult(res: Record<string, unknown> | undefined): Camer
 
 export class TapoCloudClient {
   readonly combinedCa: string[];
-  private cipcUrl = "";
+  private cipcUrl: Promise<string> | null = null;
   private iotAppServer = "";
   private servicesSyncVersion: "v2" | "v1" = "v2";
   private playbackIndexCache = new Map<
@@ -466,7 +466,7 @@ export class TapoCloudClient {
   }
 
   resetServiceCache(): void {
-    this.cipcUrl = "";
+    this.cipcUrl = null;
     this.iotAppServer = "";
     this.servicesSyncVersion = "v2";
     this.playbackIndexCache.clear();
@@ -881,9 +881,13 @@ export class TapoCloudClient {
     return url.replace(/^http:\/\//, "https://");
   }
 
-  private async ensureCipc(baseUrl: string, token: string): Promise<string> {
+  private ensureCipc(baseUrl: string, token: string): Promise<string> {
     if (!this.cipcUrl) {
-      this.cipcUrl = await this.discoverService(baseUrl, token, "cipc.api.cloud");
+      const discovery = this.discoverService(baseUrl, token, "cipc.api.cloud");
+      this.cipcUrl = discovery;
+      discovery.catch(() => {
+        if (this.cipcUrl === discovery) this.cipcUrl = null;
+      });
     }
     return this.cipcUrl;
   }
@@ -2251,9 +2255,17 @@ export class TapoCloudClient {
     baseUrl: string,
     token: string,
     device: CameraMeta,
-    options: { resolution: StreamQuality; streamType: 0 | 1 | 2; trackId?: string },
+    options: {
+      resolution: StreamQuality;
+      streamType: 0 | 1 | 2;
+      trackId?: string;
+      signal?: AbortSignal;
+      onHttpStatus?: (status: number) => void;
+    },
   ): Promise<RelayTarget> {
-    const cipcBase = await this.ensureCipc(baseUrl, token);
+    const discovery = this.ensureCipc(baseUrl, token);
+    const cipcBase = await discovery;
+    options.signal?.throwIfAborted();
     const playerId = randomUUID();
     const payload: Record<string, unknown> = {
       deviceId: device.deviceId,
@@ -2285,17 +2297,20 @@ export class TapoCloudClient {
       },
       body: JSON.stringify(payload),
       tls: { ca: this.combinedCa },
-      signal: AbortSignal.timeout(20_000),
+      signal: options.signal
+        ? AbortSignal.any([options.signal, AbortSignal.timeout(20_000)])
+        : AbortSignal.timeout(20_000),
     });
 
+    options.onHttpStatus?.(res.status);
     const decoded = (await res.json().catch(() => ({}))) as Record<string, unknown>;
     const err = getErrorCode(decoded);
     if (res.status === 401 || err === -20651) {
-      this.cipcUrl = "";
+      if (this.cipcUrl === discovery) this.cipcUrl = null;
       throw new TapoCloudError(tServer(this.getLang(), "session_expired_token"), -20651, true);
     }
     if (err !== 0) {
-      this.cipcUrl = "";
+      if (!DEVICE_ERROR_KEYS[err] && this.cipcUrl === discovery) this.cipcUrl = null;
       throw new TapoCloudError(this.deviceErrorMessage(err, "relay_rejected_code"), err);
     }
 
@@ -2521,6 +2536,7 @@ export function attachSocketInactivityTimeout(
 export function createRelayPartDemuxer(
   onPart: (headers: Record<string, string>, payload: Buffer) => void,
   getLang: () => ResolvedLanguage = () => "en",
+  onHttpStatus?: (status: number) => void,
 ) {
   let buf: Buffer = Buffer.alloc(0);
   let httpHeadParsed = false;
@@ -2560,6 +2576,7 @@ export function createRelayPartDemuxer(
         buf = buf.subarray(headerEnd + 4);
         httpHeadParsed = true;
         httpStatus = headText.split("\r\n")[0]?.trim();
+        onHttpStatus?.(Number(httpStatus?.match(/^HTTP\/1\.[01] (\d{3})\b/)?.[1] ?? 0));
         if (httpStatus && !httpStatus.startsWith("HTTP/1.1 200") && !httpStatus.startsWith("HTTP/1.0 200")) {
           throw new TapoCloudError(tServer(getLang(), "relay_http_status", { status: httpStatus }));
         }
